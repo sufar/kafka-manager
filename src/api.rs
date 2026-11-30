@@ -42,6 +42,9 @@ use tokio::sync::mpsc;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+/// 消息扫描属于重 I/O 操作。全局限制并发，避免多个“扫描全部保留消息”任务同时打满 Broker。
+static MESSAGE_QUERY_SEMAPHORE: Semaphore = Semaphore::const_new(2);
+
 /// 流式消息事件（通过 Tauri Channel 发送给前端，data 为结构化 JSON 对象，
 /// 前端直接使用，无需 JSON.parse——避免消息体被双重序列化）
 #[derive(Clone, Debug, serde::Serialize)]
@@ -431,20 +434,39 @@ pub async fn start_message_list_stream(
     let fetch_mode = get_optional_string_param(&body, "fetchMode");
     let sort = get_optional_string_param(&body, "sort");
     // 前端已查询过 topic 详情时可透传分区列表，省掉一次 fetch_metadata
-    let partitions_hint: Option<Vec<i32>> = body.get("partitions")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_i64().map(|n| n as i32)).filter(|p| *p >= 0).collect());
+    let partitions_hint: Option<Vec<i32>> =
+        body.get("partitions")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_i64().map(|n| n as i32))
+                    .filter(|p| *p >= 0)
+                    .collect()
+            });
 
     // 首先确保集群客户端已创建
     let config = ensure_cluster_client(&state, &cluster_id).await?;
     let max_msgs = limit.or(max_messages).unwrap_or(100);
+    let search_enabled = search.as_deref().is_some_and(|keyword| !keyword.is_empty());
+    let max_msgs = if search_enabled { max_msgs.max(1) } else { max_msgs };
+    let search_options = if search_enabled {
+        Some(SearchOptions::from_body(&body, max_msgs)?)
+    } else {
+        None
+    };
 
     // Schema Registry 配置：流式列表与非流式一致解码 Avro/Protobuf
     let schema_info = {
         let pool = state.get_pool();
-        let cfg = SchemaRegistryStore::get_config(&pool, &cluster_id).await.ok().flatten();
+        let cfg = SchemaRegistryStore::get_config(&pool, &cluster_id)
+            .await
+            .ok()
+            .flatten();
         if cfg.is_some() {
-            SchemaStore::get_latest_schema(&pool, &cluster_id, &topic).await.ok().flatten()
+            SchemaStore::get_latest_schema(&pool, &cluster_id, &topic)
+                .await
+                .ok()
+                .flatten()
                 .map(|s| (s.schema_type, s.schema_json))
         } else {
             None
@@ -454,9 +476,19 @@ pub async fn start_message_list_stream(
     let (tx, rx) = mpsc::channel::<StreamEvent>(100);
     let brokers = config.brokers.clone();
     let cancel_token_clone = cancel_token.clone();
+    let query_permit = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => {
+            return Err(AppError::BadRequest("Message query cancelled".to_string()));
+        }
+        permit = MESSAGE_QUERY_SEMAPHORE.acquire() => {
+            permit.map_err(|e| AppError::Internal(format!("Message query semaphore closed: {}", e)))?
+        }
+    };
 
-    // 在后台任务中执行消息获取和流式发送
+    // 在后台任务中执行消息获取和流式发送；permit 随任务持有到 complete/error。
     tokio::spawn(async move {
+        let _query_permit = query_permit;
         let result = fetch_messages_streaming_sse(
             &brokers,
             &topic,
@@ -471,14 +503,23 @@ pub async fn start_message_list_stream(
             sort.as_deref(),
             partitions_hint,
             schema_info,
+            search_options,
             tx.clone(),
             cancel_token_clone,
-        ).await;
+        )
+        .await;
 
         match result {
-            Ok(actual_total) => {
-                // 发送完成标记（带实际发送条数，过滤查询时远小于 total_target）
-                let _ = tx.send(StreamEvent::new("complete", serde_json::json!({ "actual_total": actual_total }))).await;
+            Ok(outcome) => {
+                let _ = tx
+                    .send(StreamEvent::new(
+                        "complete",
+                        serde_json::json!({
+                            "actual_total": outcome.sent,
+                            "search": outcome.search,
+                        }),
+                    ))
+                    .await;
             }
             Err(e) => {
                 // 发送错误
@@ -2286,6 +2327,140 @@ const MAX_QUERY_TIME_SECS: u64 = 85;
 const FIRST_MESSAGE_TIMEOUT_SECS: u64 = 75;
 /// 收到首条消息后的饥饿等待上限（正常路径由 EOF 结束，这里仅作 EOF 未触发的兜底）
 const STARVATION_SECS: u64 = 30;
+/// 关键词搜索默认每批最多读取 64MiB，防止大 value Topic 按条数扫描时失控。
+const DEFAULT_SEARCH_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+/// 每批搜索的时间预算。全量搜索由前端携带游标自动续批，而不是单次请求无限扫描。
+const DEFAULT_SEARCH_SCAN_DURATION_MS: u64 = 10_000;
+const SEARCH_CURSOR_VERSION: u8 = 1;
+
+#[derive(Clone, Debug)]
+struct SearchOptions {
+    /// 每分区每批的 offset 窗口宽度；与实际消息数可能不同（compact 后 offset 有空洞）。
+    scan_batch_size: usize,
+    /// 全分区合计原始消息扫描预算；未指定时按 scan_batch_size * 分区数计算。
+    max_scan_messages: Option<usize>,
+    max_scan_bytes: u64,
+    max_scan_duration_ms: u64,
+    /// 全分区合计匹配结果预算。
+    max_results: Option<usize>,
+    cursor: Option<MessageSearchCursor>,
+}
+
+impl SearchOptions {
+    fn from_body(body: &Value, max_messages: usize) -> Result<Self> {
+        let positive_usize = |key: &str| {
+            get_optional_i64_param(body, key)
+                .filter(|v| *v > 0)
+                .map(|v| (v as usize).min(100_000))
+        };
+        let cursor = body
+            .get("search_cursor")
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value::<MessageSearchCursor>(v.clone()))
+            .transpose()
+            .map_err(|e| AppError::BadRequest(format!("Invalid search_cursor: {}", e)))?;
+        Ok(Self {
+            scan_batch_size: positive_usize("scan_batch_size")
+                .unwrap_or(max_messages)
+                .clamp(1, 100_000),
+            max_scan_messages: positive_usize("max_scan_messages"),
+            max_scan_bytes: get_optional_i64_param(body, "max_scan_bytes")
+                .filter(|v| *v > 0)
+                .map(|v| (v as u64).min(1024 * 1024 * 1024))
+                .unwrap_or(DEFAULT_SEARCH_SCAN_BYTES),
+            max_scan_duration_ms: get_optional_i64_param(body, "max_scan_duration_ms")
+                .filter(|v| *v > 0)
+                .map(|v| (v as u64).min(MAX_QUERY_TIME_SECS * 1000))
+                .unwrap_or(DEFAULT_SEARCH_SCAN_DURATION_MS),
+            max_results: positive_usize("max_results"),
+            cursor,
+        })
+    }
+}
+
+/// 可序列化续扫游标。固定 Topic、查询条件及 high-watermark 快照，避免续扫时新消息造成重复。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct MessageSearchCursor {
+    version: u8,
+    topic: String,
+    search: String,
+    search_in: String,
+    fetch_mode: String,
+    start_time: Option<i64>,
+    end_time: Option<i64>,
+    partitions: HashMap<i32, PartitionSearchCursor>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PartitionSearchCursor {
+    /// 本次搜索的逻辑边界（均为 inclusive），不是当前批次窗口。
+    start_offset: i64,
+    end_offset: i64,
+    /// 无活动窗口时：newest 为最高未扫描 offset，oldest 为最低未扫描 offset；
+    /// 有活动窗口时：窗口内下一条待消费 offset。
+    next_offset: i64,
+    /// Kafka 只能向前消费。newest 模式部分窗口被预算中断后，需要保留窗口两端，
+    /// 续扫窗口剩余部分，再跳到更早窗口，避免漏掉窗口尾部或重复整个 Topic。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_start: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_end: Option<i64>,
+    #[serde(default)]
+    done: bool,
+    #[serde(default)]
+    retention_truncated: bool,
+}
+
+impl PartitionSearchCursor {
+    fn new(start_offset: i64, end_offset: i64, newest: bool) -> Self {
+        let done = start_offset > end_offset;
+        Self {
+            start_offset,
+            end_offset,
+            next_offset: if newest { end_offset } else { start_offset },
+            window_start: None,
+            window_end: None,
+            done,
+            retention_truncated: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct SearchProgress {
+    scanned_messages: usize,
+    scanned_bytes: u64,
+    matched_messages: usize,
+    partitions_completed: usize,
+    partitions_total: usize,
+    elapsed_ms: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct SearchQueryOutcome {
+    complete: bool,
+    has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<MessageSearchCursor>,
+    scanned_messages: usize,
+    scanned_bytes: u64,
+    matched_messages: usize,
+    partitions_completed: usize,
+    partitions_total: usize,
+    stop_reason: &'static str,
+    retention_truncated: bool,
+    elapsed_ms: u64,
+}
+
+struct QueryOutcome {
+    sent: usize,
+    search: Option<SearchQueryOutcome>,
+}
+
+struct CalculatedOffsets {
+    ranges: HashMap<i32, TimeRangeInfo>,
+    search_partitions: HashMap<i32, PartitionSearchCursor>,
+}
 
 /// 查询类 consumer 的统一配置（流式/非流式/单条获取共用，避免多处复制导致配置漂移。
 /// 原实现 max.partition.fetch.bytes 被设置两次，大批量分支的 50MB 总是被覆盖回 10MB）
@@ -2438,8 +2613,161 @@ fn try_decode_schema_value(schema_type: &str, schema_json: &str, value: &str) ->
     serde_json::to_string(&json_value).ok()
 }
 
+/// 完成当前窗口并推进到逻辑范围内的下一段未扫描区域。
+fn complete_search_window(cursor: &mut PartitionSearchCursor, newest: bool) {
+    let (Some(window_start), Some(window_end)) = (cursor.window_start, cursor.window_end) else {
+        return;
+    };
+    cursor.next_offset = if newest {
+        window_start.saturating_sub(1)
+    } else {
+        window_end.saturating_add(1)
+    };
+    cursor.done = if newest {
+        window_start <= cursor.start_offset
+    } else {
+        window_end >= cursor.end_offset
+    };
+    cursor.window_start = None;
+    cursor.window_end = None;
+}
+
+/// 为分区规划本批窗口；返回 None 表示该分区的逻辑范围已全部扫描。
+fn plan_search_window(
+    cursor: &mut PartitionSearchCursor,
+    batch_size: usize,
+    newest: bool,
+) -> Option<(i64, i64)> {
+    if cursor.done {
+        return None;
+    }
+    if let (Some(window_start), Some(window_end)) = (cursor.window_start, cursor.window_end) {
+        if cursor.next_offset <= window_end && window_start <= window_end {
+            return Some((cursor.next_offset.max(window_start), window_end));
+        }
+        complete_search_window(cursor, newest);
+    }
+    if cursor.done {
+        return None;
+    }
+
+    let width = batch_size.max(1) as i64;
+    let (start, end) = if newest {
+        let end = cursor.next_offset.min(cursor.end_offset);
+        if end < cursor.start_offset {
+            cursor.done = true;
+            return None;
+        }
+        ((end - width + 1).max(cursor.start_offset), end)
+    } else {
+        let start = cursor.next_offset.max(cursor.start_offset);
+        if start > cursor.end_offset {
+            cursor.done = true;
+            return None;
+        }
+        (
+            start,
+            start.saturating_add(width - 1).min(cursor.end_offset),
+        )
+    };
+    cursor.window_start = Some(start);
+    cursor.window_end = Some(end);
+    cursor.next_offset = start;
+    Some((start, end))
+}
+
+/// 续扫时应用最新 watermark。未扫描部分若已被 retention/truncation 删除，跳过并显式上报，
+/// 绝不能依赖 auto.offset.reset 静默重读或漏读。
+fn apply_cursor_watermarks(cursor: &mut PartitionSearchCursor, low: i64, high: i64, newest: bool) {
+    if cursor.done {
+        return;
+    }
+    let current_end = high.saturating_sub(1);
+    if low > cursor.start_offset {
+        cursor.start_offset = low;
+        cursor.retention_truncated = true;
+    }
+    if current_end < cursor.end_offset {
+        cursor.end_offset = current_end;
+        cursor.retention_truncated = true;
+    }
+    if cursor.start_offset > cursor.end_offset {
+        cursor.done = true;
+        cursor.window_start = None;
+        cursor.window_end = None;
+        return;
+    }
+
+    if let (Some(window_start), Some(window_end)) = (cursor.window_start, cursor.window_end) {
+        cursor.next_offset = cursor.next_offset.max(low);
+        let clamped_window_end = window_end.min(cursor.end_offset);
+        cursor.window_end = Some(clamped_window_end);
+        if cursor.next_offset > clamped_window_end || window_start > clamped_window_end {
+            complete_search_window(cursor, newest);
+        }
+    }
+
+    if cursor.window_start.is_none() && !cursor.done {
+        if newest {
+            cursor.next_offset = cursor.next_offset.min(cursor.end_offset);
+            if cursor.next_offset < cursor.start_offset {
+                cursor.done = true;
+            }
+        } else {
+            cursor.next_offset = cursor.next_offset.max(cursor.start_offset);
+            if cursor.next_offset > cursor.end_offset {
+                cursor.done = true;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_search_cursor(
+    cursor: &MessageSearchCursor,
+    topic: &str,
+    search: &str,
+    search_in: &str,
+    fetch_mode: &str,
+    start_time: Option<i64>,
+    end_time: Option<i64>,
+    partitions: &[i32],
+) -> Result<()> {
+    let valid = cursor.version == SEARCH_CURSOR_VERSION
+        && cursor.topic == topic
+        && cursor.search == search
+        && cursor.search_in == search_in
+        && cursor.fetch_mode == fetch_mode
+        && cursor.start_time == start_time
+        && cursor.end_time == end_time
+        && cursor.partitions.len() == partitions.len()
+        && partitions.iter().all(|p| cursor.partitions.contains_key(p));
+    if !valid {
+        return Err(AppError::BadRequest(
+            "search_cursor does not match the topic, query conditions, or partitions".to_string(),
+        ));
+    }
+    for state in cursor.partitions.values() {
+        if state.window_start.is_some() != state.window_end.is_some() {
+            return Err(AppError::BadRequest(
+                "Invalid search_cursor window".to_string(),
+            ));
+        }
+        if let (Some(start), Some(end)) = (state.window_start, state.window_end) {
+            if start > end || state.next_offset < start || state.next_offset > end.saturating_add(1)
+            {
+                return Err(AppError::BadRequest(
+                    "Invalid search_cursor position".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 批量计算所有分区的读取范围（start/end offset 均 inclusive）
 /// offsets_for_times 一次 RPC 覆盖全部分区（原实现每分区各 2 次 RPC）
+#[allow(clippy::too_many_arguments)]
 fn calculate_offsets_batch(
     consumer: &QueryConsumer,
     topic: &str,
@@ -2449,30 +2777,33 @@ fn calculate_offsets_batch(
     start_time: Option<i64>,
     end_time: Option<i64>,
     fetch_mode: Option<&str>,
-) -> Result<HashMap<i32, TimeRangeInfo>> {
+    search: Option<(&SearchOptions, &MessageSearchCursor)>,
+) -> Result<CalculatedOffsets> {
     use rdkafka::consumer::Consumer;
     use rdkafka::TopicPartitionList;
     use std::time::Duration;
 
     let empty_range = |low: i64, high: i64| TimeRangeInfo {
         start_offset: low,
-        end_offset: low - 1, // start > end 表示空范围
+        end_offset: low - 1,
         low_watermark: low,
         high_watermark: high,
     };
+    let is_resume = search.is_some_and(|(_, cursor)| !cursor.partitions.is_empty());
+    let newest = fetch_mode != Some("oldest");
 
-    // 1. watermarks：两次批量 ListOffsets RPC 覆盖全部分区（原实现每分区串行一次 RPC，
-    //    慢链路 N×RTT）；批量失败的分区回退串行 fetch_watermarks（共享同一 consumer/连接）
+    // watermarks：批量 ListOffsets RPC 覆盖全部分区。
     let watermarks = fetch_watermarks_batch(consumer, topic, partitions)?;
 
-    // 2. 批量 offsets_for_times：start_time / end_time 各一次 RPC
+    // 续扫游标已固定时间范围对应的 offset，无需再次 offsets_for_times。
     let query_offsets_for_time = |ts: i64| -> HashMap<i32, i64> {
         let mut tpl = TopicPartitionList::new();
         let mut has_valid = false;
         for &p in partitions {
             let (low, high) = watermarks[&p];
             if low < high {
-                tpl.add_partition_offset(topic, p, rdkafka::Offset::Offset(ts)).ok();
+                tpl.add_partition_offset(topic, p, rdkafka::Offset::Offset(ts))
+                    .ok();
                 has_valid = true;
             }
         }
@@ -2480,14 +2811,11 @@ fn calculate_offsets_batch(
         if !has_valid {
             return map;
         }
-        // 30s 超时 + 1 次重试：慢 broker 上一次 15s 超时会静默退化为全窗口扫描
         for attempt in 1..=2 {
             match consumer.offsets_for_times(tpl.clone(), Duration::from_secs(30)) {
                 Ok(r) => {
                     for elem in r.elements_for_topic(topic) {
-                        // 分区级错误（如 LeaderNotAvailable）不得入图：其 offset 为哨兵负值，
-                        // 原逻辑会落到 Some(_) 分支被当成"时间戳晚于所有消息"→ 空范围，
-                        // 静默丢失该分区数据。跳过让它走 None 回退（watermark 全窗口，保守多查不丢数据）
+                        // 错误分区回退 watermark，保守多查但不静默丢数据。
                         if elem.error().is_err() {
                             continue;
                         }
@@ -2496,63 +2824,124 @@ fn calculate_offsets_batch(
                     break;
                 }
                 Err(e) => {
-                    tracing::warn!("[Query] offsets_for_times(ts={}) attempt {}/2 failed: {}", ts, attempt, e);
+                    tracing::warn!(
+                        "[Query] offsets_for_times(ts={}) attempt {}/2 failed: {}",
+                        ts,
+                        attempt,
+                        e
+                    );
                 }
             }
         }
         if map.is_empty() {
-            tracing::warn!("[Query] offsets_for_times(ts={}) failed after retries, falling back to watermarks", ts);
+            tracing::warn!(
+                "[Query] offsets_for_times(ts={}) failed after retries, falling back to watermarks",
+                ts
+            );
         }
         map
     };
 
     let start_offsets = match start_time {
-        Some(ts) if ts > 0 => Some(query_offsets_for_time(ts)),
+        Some(ts) if ts > 0 && !is_resume => Some(query_offsets_for_time(ts)),
         _ => None,
     };
     let end_offsets = match end_time {
-        Some(ts) if ts > 0 => Some(query_offsets_for_time(ts)),
+        Some(ts) if ts > 0 && !is_resume => Some(query_offsets_for_time(ts)),
         _ => None,
     };
     let has_time_range = start_offsets.is_some() || end_offsets.is_some();
-
-    // start_time > end_time 的范围整体无效
     let invalid_range = matches!((start_time, end_time), (Some(s), Some(e)) if s > e);
 
     let mut result = HashMap::with_capacity(partitions.len());
+    let mut search_partitions = HashMap::new();
     for &p in partitions {
         let (low, high) = watermarks[&p];
+        let high_offset = high - 1;
+
+        if let Some((options, base_cursor)) = search {
+            let mut cursor = if is_resume {
+                let mut cursor = base_cursor.partitions[&p].clone();
+                apply_cursor_watermarks(&mut cursor, low, high, newest);
+                cursor
+            } else if low >= high || invalid_range {
+                PartitionSearchCursor::new(low, low - 1, newest)
+            } else {
+                let mut start_offset = low;
+                let mut end_offset = high_offset;
+                if let Some(off) = specific_offset.filter(|off| *off >= 0) {
+                    start_offset = off.max(low);
+                } else if has_time_range {
+                    start_offset = match &start_offsets {
+                        Some(m) => match m.get(&p) {
+                            Some(&raw) if raw >= 0 => raw.clamp(low, high_offset),
+                            Some(_) => high_offset,
+                            None => low,
+                        },
+                        None => low,
+                    };
+                    end_offset = match &end_offsets {
+                        Some(m) => match m.get(&p) {
+                            Some(&raw) if raw >= 0 => raw.saturating_sub(1).clamp(low, high_offset),
+                            Some(_) => high_offset,
+                            None => high_offset,
+                        },
+                        None => high_offset,
+                    };
+                    if start_offset > end_offset {
+                        std::mem::swap(&mut start_offset, &mut end_offset);
+                    }
+                }
+                PartitionSearchCursor::new(start_offset, end_offset, newest)
+            };
+
+            let window = plan_search_window(&mut cursor, options.scan_batch_size, newest);
+            result.insert(
+                p,
+                match window {
+                    Some((start_offset, end_offset)) => TimeRangeInfo {
+                        start_offset,
+                        end_offset,
+                        low_watermark: low,
+                        high_watermark: high,
+                    },
+                    None => empty_range(low, high),
+                },
+            );
+            search_partitions.insert(p, cursor);
+            continue;
+        }
+
+        // 普通浏览保持原有语义：newest 截取尾部 max_messages，oldest 由结果数限制停止。
         if low >= high || invalid_range {
             result.insert(p, empty_range(low, high));
             continue;
         }
-        let high_offset = high - 1;
-
-        // 用户指定 offset（仅单分区查询时传入）：从该 offset 读到末尾
         if let Some(off) = specific_offset {
             if off >= 0 {
-                result.insert(p, TimeRangeInfo {
-                    start_offset: off,
-                    end_offset: high_offset,
-                    low_watermark: low,
-                    high_watermark: high,
-                });
+                result.insert(
+                    p,
+                    TimeRangeInfo {
+                        start_offset: off,
+                        end_offset: high_offset,
+                        low_watermark: low,
+                        high_watermark: high,
+                    },
+                );
                 continue;
             }
         }
-
         if has_time_range {
             let mut start_off = match &start_offsets {
                 Some(m) => match m.get(&p) {
                     Some(&raw) if raw >= 0 => raw.clamp(low, high_offset),
-                    Some(_) => high_offset, // -1：时间戳晚于所有消息
-                    None => low,            // RPC 失败/缺失：回退 low watermark
+                    Some(_) => high_offset,
+                    None => low,
                 },
                 None => low,
             };
             let mut end_off = match &end_offsets {
                 Some(m) => match m.get(&p) {
-                    // end_time 对应的 offset 是 >= 该时间的第一条消息，有效结束为其 - 1
                     Some(&raw) if raw >= 0 => raw.saturating_sub(1).clamp(low, high_offset),
                     Some(_) => high_offset,
                     None => high_offset,
@@ -2562,48 +2951,43 @@ fn calculate_offsets_batch(
             if start_off > end_off {
                 std::mem::swap(&mut start_off, &mut end_off);
             }
-            // newest：从范围尾部向前取 max_messages 条
-            let start_off = match fetch_mode {
-                Some("newest") => {
-                    let range_size = end_off - start_off + 1;
-                    let to_fetch = (max_messages as i64).min(range_size);
-                    (end_off - to_fetch + 1).max(start_off)
-                }
-                _ => start_off,
-            };
-            result.insert(p, TimeRangeInfo {
-                start_offset: start_off,
-                end_offset: end_off,
-                low_watermark: low,
-                high_watermark: high,
-            });
+            if newest {
+                let range_size = end_off - start_off + 1;
+                let to_fetch = (max_messages as i64).min(range_size);
+                start_off = (end_off - to_fetch + 1).max(start_off);
+            }
+            result.insert(
+                p,
+                TimeRangeInfo {
+                    start_offset: start_off,
+                    end_offset: end_off,
+                    low_watermark: low,
+                    high_watermark: high,
+                },
+            );
             continue;
         }
 
-        // 无时间范围：按 fetch_mode 取头部/尾部窗口
-        match fetch_mode {
-            Some("oldest") => {
-                result.insert(p, TimeRangeInfo {
-                    start_offset: low,
-                    end_offset: high_offset,
-                    low_watermark: low,
-                    high_watermark: high,
-                });
-            }
-            _ => {
-                // newest / 默认：从尾部向前取 max_messages 条
-                let start = (high_offset - (max_messages.saturating_sub(1)) as i64).max(low);
-                result.insert(p, TimeRangeInfo {
-                    start_offset: start,
-                    end_offset: high_offset,
-                    low_watermark: low,
-                    high_watermark: high,
-                });
-            }
-        }
+        let start_offset = if newest {
+            (high_offset - (max_messages.saturating_sub(1)) as i64).max(low)
+        } else {
+            low
+        };
+        result.insert(
+            p,
+            TimeRangeInfo {
+                start_offset,
+                end_offset: high_offset,
+                low_watermark: low,
+                high_watermark: high,
+            },
+        );
     }
 
-    Ok(result)
+    Ok(CalculatedOffsets {
+        ranges: result,
+        search_partitions,
+    })
 }
 
 /// 归并堆节点：asc 时堆顶是最早消息（最小堆），desc 时堆顶是最晚消息（最大堆）
@@ -2677,23 +3061,30 @@ struct QueryParams {
     truncate_value: Option<usize>,
     /// 分区解析完成回调（流式路径用来推迟发送 start 事件，带上准确的分区数）
     on_partitions_resolved: Option<Box<dyn FnOnce(usize) + Send>>,
+    /// 仅交互式关键词搜索启用；普通浏览和非流式导出保持原行为。
+    search_options: Option<SearchOptions>,
+    progress_callback: Option<Box<dyn FnMut(SearchProgress) + Send>>,
 }
 
 /// 消息查询引擎：单 consumer 读取所有分区 + K 路归并有序输出
-/// 阻塞实现，调用方必须用 spawn_blocking 包裹。返回成功发送的消息条数
+/// 阻塞实现，调用方必须用 spawn_blocking 包裹。返回发送条数及可选搜索进度/游标。
 fn run_message_query(
     mut params: QueryParams,
     cancel: CancellationToken,
     mut emit: impl FnMut(crate::kafka::consumer::KafkaMessage) -> Emit,
-) -> Result<usize> {
+) -> Result<QueryOutcome> {
     use rdkafka::consumer::Consumer;
     use rdkafka::{Message, TopicPartitionList};
     use std::time::{Duration, Instant};
 
     let query_start = Instant::now();
+    let newest = params.fetch_mode.as_deref() != Some("oldest");
+    let fetch_mode = if newest { "newest" } else { "oldest" }.to_string();
+    let search_in = params.search_in.as_deref().unwrap_or("all").to_string();
     tracing::info!(
-        "[Query] topic={}, partitions={:?}, max_messages={}/partition, fetch_mode={:?}, desc={}",
-        params.topic, params.partitions, params.max_messages, params.fetch_mode, params.is_desc
+        "[Query] topic={}, partitions={:?}, max_messages={}/partition, fetch_mode={:?}, desc={}, resumable_search={}",
+        params.topic, params.partitions, params.max_messages, params.fetch_mode, params.is_desc,
+        params.search_options.is_some()
     );
 
     let unique_suffix = std::time::SystemTime::now()
@@ -2701,79 +3092,150 @@ fn run_message_query(
         .unwrap_or_default()
         .as_millis();
     let group_id = format!("kafka-mgr-query-{}-{}", std::process::id(), unique_suffix);
-    // 拉取配置按批量大小选择（max_messages>1000 走大缓冲）。曾实验查询路径一律用
-    // min.bytes=64KB 累积型配置试图合并 fetch 周期，实测反而劣化（26s→37s）：
-    // 该慢链路的瓶颈是 ~0.3MB/s 吞吐硬上限（非 broker 周期延迟），min.bytes=1 的
-    // 小响应首包更早、进度更平滑。勿再为此改累积型。
-    let mut cfg = build_query_consumer_config(&params.brokers, &group_id, params.max_messages > 1000);
-    // 2s 周期输出 broker 级统计（wire 速率/RTT/throttle），慢查询定位用
+    let large_fetch = params
+        .search_options
+        .as_ref()
+        .map_or(params.max_messages > 1000, |options| {
+            options.scan_batch_size > 1000
+        });
+    let mut cfg = build_query_consumer_config(&params.brokers, &group_id, large_fetch);
     cfg.set("statistics.interval.ms", "2000");
     let consumer: QueryConsumer = cfg.create_with_context(QueryConsumerContext)?;
     let mut t_phase = Instant::now();
 
-    // 分区列表：调用方未提供时用这个 consumer 自己的 metadata 解析
     if params.partitions.is_empty() {
         params.partitions = resolve_partitions(&consumer, &params.topic)?;
     }
     if let Some(cb) = params.on_partitions_resolved.take() {
         cb(params.partitions.len());
     }
-    let partitions = params.partitions.as_slice();
 
-    // 批量计算每个分区的读取范围
-    let ranges = calculate_offsets_batch(
+    // 初始搜索建立固定 high-watermark 的逻辑边界；续扫严格校验查询指纹。
+    let base_search_cursor = match &params.search_options {
+        Some(options) => {
+            let keyword = params.search.as_deref().unwrap_or_default();
+            let cursor = match &options.cursor {
+                Some(cursor) => {
+                    validate_search_cursor(
+                        cursor,
+                        &params.topic,
+                        keyword,
+                        &search_in,
+                        &fetch_mode,
+                        params.start_time,
+                        params.end_time,
+                        &params.partitions,
+                    )?;
+                    cursor.clone()
+                }
+                None => MessageSearchCursor {
+                    version: SEARCH_CURSOR_VERSION,
+                    topic: params.topic.clone(),
+                    search: keyword.to_string(),
+                    search_in: search_in.clone(),
+                    fetch_mode: fetch_mode.clone(),
+                    start_time: params.start_time,
+                    end_time: params.end_time,
+                    partitions: HashMap::new(),
+                },
+            };
+            Some(cursor)
+        }
+        None => None,
+    };
+
+    let max_scan_messages = params.search_options.as_ref().map(|options| {
+        options
+            .max_scan_messages
+            .unwrap_or_else(|| {
+                options
+                    .scan_batch_size
+                    .saturating_mul(params.partitions.len())
+            })
+            .max(1)
+    });
+    let max_results = params.search_options.as_ref().map(|options| {
+        options
+            .max_results
+            .unwrap_or_else(|| params.max_messages.saturating_mul(params.partitions.len()))
+            .max(1)
+    });
+    let max_scan_bytes = params
+        .search_options
+        .as_ref()
+        .map(|options| options.max_scan_bytes);
+    let max_scan_duration = params
+        .search_options
+        .as_ref()
+        .map(|options| Duration::from_millis(options.max_scan_duration_ms));
+
+    let calculated = calculate_offsets_batch(
         &consumer,
         &params.topic,
-        partitions,
+        &params.partitions,
         params.max_messages,
         params.offset,
         params.start_time,
         params.end_time,
         params.fetch_mode.as_deref(),
+        params
+            .search_options
+            .as_ref()
+            .zip(base_search_cursor.as_ref()),
     )?;
+    let ranges = calculated.ranges;
+    let mut search_partitions = calculated.search_partitions;
     let t_offsets = t_phase.elapsed();
     t_phase = Instant::now();
 
-    // 分区状态 + assign（空分区/空范围直接标记完成，不参与拉取）
     struct PState {
+        partition: i32,
         start_offset: i64,
-        end_offset: i64, // inclusive
+        end_offset: i64,
         remaining: usize,
         done: bool,
         in_heap: usize,
+        search: Option<PartitionSearchCursor>,
     }
     let mut states: Vec<PState> = Vec::with_capacity(params.partitions.len());
     let mut part_index: HashMap<i32, usize> = HashMap::with_capacity(params.partitions.len());
     let mut tpl = TopicPartitionList::new();
     let mut active_count = 0usize;
-    for (idx, &p) in params.partitions.iter().enumerate() {
+    for &p in &params.partitions {
         let tr = &ranges[&p];
+        let search = search_partitions.remove(&p);
         let done = params.max_messages == 0
             || tr.start_offset > tr.end_offset
             || tr.high_watermark <= tr.low_watermark
-            || tr.start_offset >= tr.high_watermark;
+            || tr.start_offset >= tr.high_watermark
+            || search.as_ref().is_some_and(|cursor| cursor.done);
         if !done {
             tpl.add_partition_offset(&params.topic, p, rdkafka::Offset::Offset(tr.start_offset))?;
             active_count += 1;
         }
         states.push(PState {
+            partition: p,
             start_offset: tr.start_offset,
             end_offset: tr.end_offset,
+            // 搜索也保留每分区结果上限，避免一个高分区长期占满全局结果预算；
+            // 达到上限只结束该分区本批，游标仍保留未扫描位置。
             remaining: params.max_messages,
             done,
             in_heap: 0,
+            search,
         });
-        part_index.insert(p, idx);
+        part_index.insert(p, states.len() - 1);
     }
 
-    if active_count == 0 {
-        tracing::info!("[Query] no partition has data in range, nothing to fetch");
-        return Ok(0);
+    if active_count > 0 {
+        consumer.assign(&tpl)?;
     }
-    consumer.assign(&tpl)?;
     tracing::info!(
         "[Query] setup done in {:?}: offsets_calc={:?}, assign={:?}, active_partitions={}",
-        query_start.elapsed(), t_offsets, t_phase.elapsed(), active_count
+        query_start.elapsed(),
+        t_offsets,
+        t_phase.elapsed(),
+        active_count
     );
 
     let search_term = params
@@ -2781,17 +3243,20 @@ fn run_message_query(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(prepare_search_term);
-
     let desc = params.is_desc;
     let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(states.len());
-    // 活跃但没有堆候选的分区数：归 0 时才允许弹出堆顶（保证全局有序）
     let mut unrepresented = active_count;
     let mut sent = 0usize;
-    let mut total_bytes = 0usize;
+    let mut matched_messages = 0usize;
+    let mut scanned_messages = 0usize;
+    let mut total_bytes = 0u64;
     let mut stopped = false;
+    let mut stop_reason: Option<&'static str> = None;
     let mut got_any = false;
     let mut last_msg_at = Instant::now();
+    let mut last_progress_at = Instant::now();
     let mut consecutive_errors = 0u32;
+    let mut progress_callback = params.progress_callback.take();
 
     macro_rules! mark_done {
         ($idx:expr) => {{
@@ -2805,14 +3270,41 @@ fn run_message_query(
             }
         }};
     }
+    macro_rules! finish_search_window {
+        ($idx:expr) => {{
+            if let Some(cursor) = states[$idx].search.as_mut() {
+                complete_search_window(cursor, newest);
+            }
+            mark_done!($idx);
+        }};
+    }
+    macro_rules! report_progress {
+        () => {{
+            if let Some(callback) = progress_callback.as_mut() {
+                let partitions_completed = states
+                    .iter()
+                    .filter(|state| state.search.as_ref().is_some_and(|cursor| cursor.done))
+                    .count();
+                callback(SearchProgress {
+                    scanned_messages,
+                    scanned_bytes: total_bytes,
+                    matched_messages,
+                    partitions_completed,
+                    partitions_total: states.len(),
+                    elapsed_ms: query_start.elapsed().as_millis() as u64,
+                });
+            }
+        }};
+    }
 
-    loop {
+    while active_count > 0 {
         if cancel.is_cancelled() {
             tracing::info!("[Query] cancelled by client, sent={}", sent);
+            stop_reason = Some("cancelled");
             break;
         }
 
-        // 所有活跃分区都有候选 → 弹出堆顶发送
+        // 所有活跃分区都有候选时才弹出，保证批内全局时间有序。
         if unrepresented == 0 {
             if let Some(top) = heap.pop() {
                 let st = &mut states[top.part];
@@ -2823,30 +3315,56 @@ fn run_message_query(
                 sent += 1;
                 if let Emit::Stop = emit(top.msg) {
                     stopped = true;
+                    stop_reason = Some("client_closed");
                     break;
                 }
                 continue;
             }
         }
 
-        // 全部分区完成 → 排空堆中剩余后结束
         if active_count == 0 {
-            while let Some(top) = heap.pop() {
-                sent += 1;
-                if let Emit::Stop = emit(top.msg) {
-                    stopped = true;
-                    break;
-                }
-            }
             break;
         }
 
-        // 全局兜底超时（正常路径由 PartitionEOF 结束）
-        let stall_limit = if got_any { STARVATION_SECS } else { FIRST_MESSAGE_TIMEOUT_SECS };
+        if let Some(limit) = max_scan_messages {
+            if scanned_messages >= limit {
+                stop_reason = Some("message_budget");
+                break;
+            }
+        }
+        if let Some(limit) = max_scan_bytes {
+            if total_bytes >= limit {
+                stop_reason = Some("byte_budget");
+                break;
+            }
+        }
+        if let Some(limit) = max_results {
+            if matched_messages >= limit {
+                stop_reason = Some("result_limit");
+                break;
+            }
+        }
+        if let Some(limit) = max_scan_duration {
+            if query_start.elapsed() >= limit {
+                stop_reason = Some("time_budget");
+                break;
+            }
+        }
+
+        let stall_limit = if got_any {
+            STARVATION_SECS
+        } else {
+            FIRST_MESSAGE_TIMEOUT_SECS
+        };
         if query_start.elapsed() >= Duration::from_secs(MAX_QUERY_TIME_SECS)
             || last_msg_at.elapsed() >= Duration::from_secs(stall_limit)
         {
-            tracing::warn!("[Query] timeout fallback: sent={}, active_partitions={}", sent, active_count);
+            tracing::warn!(
+                "[Query] timeout fallback: sent={}, active_partitions={}",
+                sent,
+                active_count
+            );
+            stop_reason = Some("timeout");
             break;
         }
 
@@ -2858,8 +3376,8 @@ fn run_message_query(
                 got_any = true;
                 last_msg_at = Instant::now();
                 consecutive_errors = 0;
-                // 消息可能因搜索/范围过滤被丢弃，但 wire 字节已产生，照常计入
-                total_bytes += msg.payload_len() + msg.key_len();
+                total_bytes =
+                    total_bytes.saturating_add((msg.payload_len() + msg.key_len()) as u64);
 
                 let idx = match part_index.get(&msg.partition()) {
                     Some(&i) => i,
@@ -2869,71 +3387,114 @@ fn run_message_query(
                     continue;
                 }
                 let msg_offset = msg.offset();
-
-                // offset 被重置（如 assign 后消息被 compact 清理）→ 跳到范围起点前的不算
                 if msg_offset < states[idx].start_offset {
                     continue;
                 }
-                // 超出范围末尾 → 分区完成
                 if msg_offset > states[idx].end_offset {
-                    mark_done!(idx);
+                    if states[idx].search.is_some() {
+                        finish_search_window!(idx);
+                    } else {
+                        mark_done!(idx);
+                    }
                     continue;
                 }
 
+                if states[idx].search.is_some() {
+                    scanned_messages += 1;
+                    if let Some(cursor) = states[idx].search.as_mut() {
+                        cursor.next_offset = msg_offset.saturating_add(1);
+                    }
+                }
+
                 let ts = msg.timestamp().to_millis();
-                // 时间范围过滤（seek 已对齐，这里防御时间戳乱序/CreateTime 场景）
+                let mut matches = true;
                 if let (Some(start), Some(t)) = (params.start_time, ts) {
                     if t < start {
-                        continue;
+                        matches = false;
                     }
                 }
                 if let (Some(end), Some(t)) = (params.end_time, ts) {
                     if t > end {
-                        // 后面的消息时间戳只会更大（近似），直接结束该分区
+                        if states[idx].search.is_none() {
+                            // 普通浏览保留原有的时间单调性快速结束优化。
+                            mark_done!(idx);
+                            continue;
+                        }
+                        // 搜索必须按 offset 游标完整扫描，不能因乱序时间戳漏消息。
+                        matches = false;
+                    }
+                }
+                if matches {
+                    if let Some(term) = &search_term {
+                        matches = message_matches_search(
+                            msg.key(),
+                            msg.payload(),
+                            term,
+                            params.search_in.as_deref(),
+                        );
+                    }
+                }
+
+                if matches {
+                    let (key, _) = convert_payload(msg.key(), None);
+                    let (value, value_truncated) =
+                        convert_payload(msg.payload(), params.truncate_value);
+                    let kafka_msg = crate::kafka::consumer::KafkaMessage {
+                        partition: msg.partition(),
+                        offset: msg_offset,
+                        key,
+                        value,
+                        timestamp: ts,
+                        value_truncated,
+                    };
+                    let st = &mut states[idx];
+                    if st.in_heap == 0 {
+                        unrepresented -= 1;
+                    }
+                    st.in_heap += 1;
+                    st.remaining -= 1;
+                    let reached_limit = st.remaining == 0;
+                    matched_messages += 1;
+                    heap.push(HeapEntry {
+                        desc,
+                        timestamp: ts,
+                        offset: msg_offset,
+                        part: idx,
+                        msg: kafka_msg,
+                    });
+                    if reached_limit {
                         mark_done!(idx);
-                        continue;
                     }
                 }
 
-                // 搜索过滤
-                if let Some(term) = &search_term {
-                    if !message_matches_search(msg.key(), msg.payload(), term, params.search_in.as_deref()) {
-                        continue;
-                    }
+                // 到达 inclusive 窗口尾即可结束，无需再等待下一条或 PartitionEOF。
+                if states[idx].search.is_some() && msg_offset >= states[idx].end_offset {
+                    finish_search_window!(idx);
                 }
-
-                let (key, _) = convert_payload(msg.key(), None);
-                let (value, value_truncated) = convert_payload(msg.payload(), params.truncate_value);
-                let kafka_msg = crate::kafka::consumer::KafkaMessage {
-                    partition: msg.partition(),
-                    offset: msg_offset,
-                    key,
-                    value,
-                    timestamp: ts,
-                    value_truncated,
-                };
-                let st = &mut states[idx];
-                if st.in_heap == 0 {
-                    unrepresented -= 1;
-                }
-                st.in_heap += 1;
-                st.remaining -= 1;
-                let reached_limit = st.remaining == 0;
-                heap.push(HeapEntry { desc, timestamp: ts, offset: msg_offset, part: idx, msg: kafka_msg });
-                if reached_limit {
-                    mark_done!(idx);
+                if last_progress_at.elapsed() >= Duration::from_millis(500) {
+                    report_progress!();
+                    last_progress_at = Instant::now();
                 }
             }
             Some(Err(rdkafka::error::KafkaError::PartitionEOF(p))) => {
-                // broker 权威信号：该分区已读到末尾
                 if let Some(&idx) = part_index.get(&p) {
-                    tracing::debug!("[Query] partition {} reached EOF", p);
-                    mark_done!(idx);
+                    if !states[idx].done {
+                        tracing::debug!("[Query] partition {} reached EOF", p);
+                        if states[idx].search.is_some() {
+                            finish_search_window!(idx);
+                        } else {
+                            mark_done!(idx);
+                        }
+                    }
                 }
             }
             Some(Err(e)) => {
                 consecutive_errors += 1;
-                tracing::warn!("[Query] poll error ({} consecutive): {}", consecutive_errors, e);
+                tracing::warn!(
+                    "[Query] poll error ({} consecutive): {}",
+                    consecutive_errors,
+                    e
+                );
                 if consecutive_errors >= 50 {
                     return Err(AppError::Kafka(e));
                 }
@@ -2943,22 +3504,71 @@ fn run_message_query(
     }
 
     if !stopped {
-        // 取消/超时路径：把堆中已收集的消息发完
         while let Some(top) = heap.pop() {
             sent += 1;
             if let Emit::Stop = emit(top.msg) {
+                stop_reason = Some("client_closed");
                 break;
             }
         }
     }
+    report_progress!();
 
     let elapsed = query_start.elapsed();
+    let search = match base_search_cursor {
+        Some(mut cursor) => {
+            cursor.partitions = states
+                .into_iter()
+                .filter_map(|state| state.search.map(|search| (state.partition, search)))
+                .collect();
+            let partitions_completed = cursor
+                .partitions
+                .values()
+                .filter(|partition| partition.done)
+                .count();
+            let partitions_total = cursor.partitions.len();
+            let complete = partitions_completed == partitions_total;
+            let has_more = !complete;
+            let retention_truncated = cursor
+                .partitions
+                .values()
+                .any(|partition| partition.retention_truncated);
+            let mut reason = stop_reason.unwrap_or(if complete {
+                "complete"
+            } else {
+                "batch_complete"
+            });
+            if has_more
+                && max_results.is_some_and(|limit| matched_messages >= limit)
+                && matches!(reason, "complete" | "batch_complete")
+            {
+                reason = "result_limit";
+            }
+            let next_cursor = if has_more { Some(cursor) } else { None };
+            Some(SearchQueryOutcome {
+                complete,
+                has_more,
+                next_cursor,
+                scanned_messages,
+                scanned_bytes: total_bytes,
+                matched_messages,
+                partitions_completed,
+                partitions_total,
+                stop_reason: reason,
+                retention_truncated,
+                elapsed_ms: elapsed.as_millis() as u64,
+            })
+        }
+        None => None,
+    };
+
     let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
     tracing::info!(
-        "[Query] done: sent={} from {} partitions in {:?} (fetched {:.1} MB, {:.2} MB/s)",
-        sent, params.partitions.len(), elapsed, total_mb, total_mb / elapsed.as_secs_f64().max(0.001)
+        "[Query] done: sent={} scanned={} from {} partitions in {:?} (fetched {:.1} MB, {:.2} MB/s), reason={:?}",
+        sent, scanned_messages, params.partitions.len(), elapsed, total_mb,
+        total_mb / elapsed.as_secs_f64().max(0.001), stop_reason
     );
-    Ok(sent)
+    Ok(QueryOutcome { sent, search })
 }
 
 /// 流式查询的批次发送器：攒批 + try_send 背压
@@ -3041,40 +3651,75 @@ async fn fetch_messages_streaming_sse(
     sort: Option<&str>,
     partitions_hint: Option<Vec<i32>>,
     schema_info: Option<(String, String)>,
+    search_options: Option<SearchOptions>,
     sse_tx: mpsc::Sender<StreamEvent>,
     cancel_token: CancellationToken,
-) -> Result<usize> {
+) -> Result<QueryOutcome> {
     let query_start = std::time::Instant::now();
     let is_desc = sort == Some("desc") || (sort.is_none() && fetch_mode != Some("oldest"));
-    let has_filter = search.is_some() || start_time.is_some() || end_time.is_some();
+    let has_filter = search.as_deref().is_some_and(|keyword| !keyword.is_empty())
+        || start_time.is_some()
+        || end_time.is_some();
+    let search_mode = search_options.is_some();
+    let scan_batch_size = search_options
+        .as_ref()
+        .map_or(max_messages, |options| options.scan_batch_size);
+    let resume_partitions = search_options
+        .as_ref()
+        .and_then(|options| options.cursor.as_ref())
+        .map(|cursor| {
+            let mut partitions: Vec<i32> = cursor.partitions.keys().copied().collect();
+            partitions.sort_unstable();
+            partitions
+        });
 
-    // 分区列表：优先前端透传；否则留空由查询 consumer 自己的 metadata 解析
-    let partitions: Vec<i32> = match partition {
-        Some(p) => vec![p],
-        None => match partitions_hint {
-            Some(ref hint) if !hint.is_empty() => hint.clone(),
-            _ => Vec::new(),
+    // 续扫以游标中的分区快照为准；首查优先使用前端已加载的分区列表。
+    let partitions: Vec<i32> = match resume_partitions {
+        Some(partitions) => partitions,
+        None => match partition {
+            Some(p) => vec![p],
+            None => match partitions_hint {
+                Some(ref hint) if !hint.is_empty() => hint.clone(),
+                _ => Vec::new(),
+            },
         },
     };
 
-    // 目标总数：hint 已知则立即准确；否则等引擎解析后由回调填入（批事件随带）
-    let total_shared = Arc::new(AtomicUsize::new(max_messages * partitions.len()));
+    // 目标总数：普通浏览是返回条数，搜索是本批计划扫描的 offset 窗口宽度。
+    let total_shared = Arc::new(AtomicUsize::new(
+        scan_batch_size.saturating_mul(partitions.len()),
+    ));
     tracing::info!(
         "[Stream] topic={}, {} partitions (hint), {} msgs/partition, desc={}, has_filter={}",
-        topic, partitions.len(), max_messages, is_desc, has_filter
+        topic,
+        partitions.len(),
+        max_messages,
+        is_desc,
+        has_filter
     );
 
     // start 事件推迟到引擎解析完分区后发送（has_filter 提示前端进度按不确定模式展示）
     let start_tx = sse_tx.clone();
     let total_for_cb = total_shared.clone();
     let on_partitions_resolved = Box::new(move |partition_count: usize| {
-        let total_target = max_messages * partition_count;
+        let total_target = scan_batch_size.saturating_mul(partition_count);
         total_for_cb.store(total_target, Ordering::Relaxed);
-        let _ = start_tx.try_send(StreamEvent::new("start", serde_json::json!({
-            "partitions": partition_count,
-            "total_target": total_target,
-            "has_filter": has_filter,
-        })));
+        let _ = start_tx.try_send(StreamEvent::new(
+            "start",
+            serde_json::json!({
+                "partitions": partition_count,
+                "total_target": total_target,
+                "scan_target": if search_mode { Some(total_target) } else { None },
+                "search_mode": search_mode,
+                "has_filter": has_filter,
+            }),
+        ));
+    });
+    let progress_tx = sse_tx.clone();
+    let progress_callback = Box::new(move |progress: SearchProgress| {
+        if let Ok(data) = serde_json::to_value(progress) {
+            let _ = progress_tx.try_send(StreamEvent::new("progress", data));
+        }
     });
 
     let params = QueryParams {
@@ -3092,10 +3737,12 @@ async fn fetch_messages_streaming_sse(
         is_desc,
         truncate_value: Some(MAX_INLINE_VALUE_BYTES),
         on_partitions_resolved: Some(on_partitions_resolved),
+        search_options,
+        progress_callback: Some(progress_callback),
     };
 
     let cancel = cancel_token.clone();
-    let sent = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         let mut batcher = StreamBatcher {
             tx: sse_tx,
             cancel: cancel.clone(),
@@ -3112,8 +3759,12 @@ async fn fetch_messages_streaming_sse(
     .await
     .map_err(|e| AppError::Internal(format!("Query task join error: {}", e)))??;
 
-    tracing::info!("[Stream] completed: sent {} in {:?}", sent, query_start.elapsed());
-    Ok(sent)
+    tracing::info!(
+        "[Stream] completed: sent {} in {:?}",
+        outcome.sent,
+        query_start.elapsed()
+    );
+    Ok(outcome)
 }
 
 /// 使用临时 consumer 获取消息（支持过滤）：与流式路径共用同一查询引擎，仅 sink 不同
@@ -3151,8 +3802,14 @@ async fn fetch_messages_with_temp_consumer(
         is_desc,
         truncate_value: None, // 导出/非流式保留完整内容
         on_partitions_resolved: None,
+        search_options: None,
+        progress_callback: None,
     };
 
+    let _query_permit = MESSAGE_QUERY_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|e| AppError::Internal(format!("Message query semaphore closed: {}", e)))?;
     let messages = tokio::task::spawn_blocking(
         move || -> Result<Vec<crate::kafka::consumer::KafkaMessage>> {
             let mut out: Vec<crate::kafka::consumer::KafkaMessage> =
@@ -5723,15 +6380,171 @@ mod query_engine_tests {
     fn test_message_matches_search_scope() {
         let term = prepare_search_term("foo");
         // all：key 或 value 命中即可
-        assert!(message_matches_search(Some(b"foo-key"), Some(b"bar"), &term, None));
-        assert!(message_matches_search(Some(b"bar"), Some(b"FOO"), &term, Some("all")));
+        assert!(message_matches_search(
+            Some(b"foo-key"),
+            Some(b"bar"),
+            &term,
+            None
+        ));
+        assert!(message_matches_search(
+            Some(b"bar"),
+            Some(b"FOO"),
+            &term,
+            Some("all")
+        ));
         // key / value 限定范围
-        assert!(message_matches_search(Some(b"foo"), None, &term, Some("key")));
-        assert!(!message_matches_search(None, Some(b"foo"), &term, Some("key")));
-        assert!(message_matches_search(None, Some(b"foo"), &term, Some("value")));
-        assert!(!message_matches_search(Some(b"foo"), None, &term, Some("value")));
+        assert!(message_matches_search(
+            Some(b"foo"),
+            None,
+            &term,
+            Some("key")
+        ));
+        assert!(!message_matches_search(
+            None,
+            Some(b"foo"),
+            &term,
+            Some("key")
+        ));
+        assert!(message_matches_search(
+            None,
+            Some(b"foo"),
+            &term,
+            Some("value")
+        ));
+        assert!(!message_matches_search(
+            Some(b"foo"),
+            None,
+            &term,
+            Some("value")
+        ));
         // 空数据不命中
         assert!(!message_matches_search(None, None, &term, None));
+    }
+
+    // ---------- 可续扫搜索游标 ----------
+
+    #[test]
+    fn test_newest_cursor_resumes_partial_window_without_skipping_tail() {
+        let mut cursor = PartitionSearchCursor::new(0, 999, true);
+        assert_eq!(plan_search_window(&mut cursor, 100, true), Some((900, 999)));
+
+        // 预算在 949 后耗尽：900..=949 已扫描，950..=999 尚未扫描。
+        cursor.next_offset = 950;
+        assert_eq!(plan_search_window(&mut cursor, 100, true), Some((950, 999)));
+        complete_search_window(&mut cursor, true);
+        assert_eq!(cursor.next_offset, 899);
+        assert!(!cursor.done);
+        assert_eq!(plan_search_window(&mut cursor, 100, true), Some((800, 899)));
+    }
+
+    #[test]
+    fn test_newest_cursor_walks_all_windows_to_log_start() {
+        let mut cursor = PartitionSearchCursor::new(0, 250, true);
+        for expected in [(151, 250), (51, 150), (0, 50)] {
+            assert_eq!(plan_search_window(&mut cursor, 100, true), Some(expected));
+            complete_search_window(&mut cursor, true);
+        }
+        assert!(cursor.done);
+        assert_eq!(plan_search_window(&mut cursor, 100, true), None);
+    }
+
+    #[test]
+    fn test_oldest_cursor_walks_all_windows_to_snapshot_end() {
+        let mut cursor = PartitionSearchCursor::new(0, 250, false);
+        for expected in [(0, 99), (100, 199), (200, 250)] {
+            assert_eq!(plan_search_window(&mut cursor, 100, false), Some(expected));
+            complete_search_window(&mut cursor, false);
+        }
+        assert!(cursor.done);
+        assert_eq!(cursor.next_offset, 251);
+    }
+
+    #[test]
+    fn test_cursor_applies_retention_without_rescans_or_hidden_loss() {
+        let mut newest = PartitionSearchCursor::new(0, 999, true);
+        assert_eq!(plan_search_window(&mut newest, 100, true), Some((900, 999)));
+        newest.next_offset = 950;
+        apply_cursor_watermarks(&mut newest, 980, 1000, true);
+        assert!(newest.retention_truncated);
+        assert_eq!(plan_search_window(&mut newest, 100, true), Some((980, 999)));
+        complete_search_window(&mut newest, true);
+        assert!(newest.done);
+
+        let mut oldest = PartitionSearchCursor::new(0, 999, false);
+        assert_eq!(plan_search_window(&mut oldest, 100, false), Some((0, 99)));
+        oldest.next_offset = 50;
+        apply_cursor_watermarks(&mut oldest, 80, 1000, false);
+        assert_eq!(plan_search_window(&mut oldest, 100, false), Some((80, 99)));
+        complete_search_window(&mut oldest, false);
+        assert_eq!(oldest.next_offset, 100);
+        assert!(!oldest.done);
+    }
+
+    #[test]
+    fn test_search_cursor_rejects_changed_query() {
+        let mut cursor = MessageSearchCursor {
+            version: SEARCH_CURSOR_VERSION,
+            topic: "orders".to_string(),
+            search: "error".to_string(),
+            search_in: "all".to_string(),
+            fetch_mode: "newest".to_string(),
+            start_time: None,
+            end_time: None,
+            partitions: HashMap::new(),
+        };
+        cursor
+            .partitions
+            .insert(0, PartitionSearchCursor::new(0, 99, true));
+        assert!(validate_search_cursor(
+            &cursor,
+            "orders",
+            "error",
+            "all",
+            "newest",
+            None,
+            None,
+            &[0]
+        )
+        .is_ok());
+        assert!(validate_search_cursor(
+            &cursor,
+            "orders",
+            "changed",
+            "all",
+            "newest",
+            None,
+            None,
+            &[0]
+        )
+        .is_err());
+        assert!(validate_search_cursor(
+            &cursor,
+            "orders",
+            "error",
+            "all",
+            "newest",
+            None,
+            None,
+            &[1]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_search_options_split_scan_and_result_budgets() {
+        let options = SearchOptions::from_body(&serde_json::json!({
+            "scan_batch_size": 100,
+            "max_scan_messages": 500,
+            "max_results": 25,
+            "max_scan_bytes": 4096,
+            "max_scan_duration_ms": 2000
+        }), 100).unwrap();
+        assert_eq!(options.scan_batch_size, 100);
+        assert_eq!(options.max_scan_messages, Some(500));
+        assert_eq!(options.max_results, Some(25));
+        assert_eq!(options.max_scan_bytes, 4096);
+        assert_eq!(options.max_scan_duration_ms, 2000);
+        assert!(options.cursor.is_none());
     }
 
     // ---------- payload 截断 ----------

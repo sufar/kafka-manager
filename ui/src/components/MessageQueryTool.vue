@@ -122,6 +122,68 @@
       </button>
     </div>
 
+    <!-- 关键词搜索：明确的续扫、全范围扫描入口及跨批次进度 -->
+    <div v-if="searchKeyword.trim() || searchSession" class="px-3 py-1.5 border-b border-base-300 bg-base-100 text-xs space-y-1">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button
+          v-if="searchSession?.hasMore"
+          class="btn btn-outline btn-xs"
+          :disabled="!canContinueSearch"
+          @click="continueSearchManually"
+        >
+          {{ continueSearchLabel }}
+        </button>
+        <button
+          class="btn btn-primary btn-outline btn-xs"
+          :disabled="!canScanAll"
+          @click="scanAllMessages"
+        >
+          {{ fullScanUsesTimeRange ? t.messages.scanSelectedRange : t.messages.scanAllRetained }}
+        </button>
+        <button
+          class="btn btn-ghost btn-xs"
+          :disabled="loading || !canQuery || !searchKeyword.trim()"
+          :title="t.messages.timeRangeFilter"
+          @click="showTimeFilters = true"
+        >
+          {{ t.messages.searchByTimeRange }}
+        </button>
+        <span v-if="searchSession?.stopReason === 'result_limit'" class="text-warning">
+          {{ t.messages.searchResultLimitReached }}
+        </span>
+        <span v-else-if="searchSession?.stopReason === 'timeout'" class="text-warning">
+          {{ t.messages.searchTimeoutPaused }}
+        </span>
+        <span v-else-if="searchSession?.complete" class="text-success">
+          {{ t.messages.searchRangeComplete }}
+        </span>
+      </div>
+
+      <template v-if="searchSession">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-base-content/70">
+          <span>{{ t.messages.searchFound }} <strong class="text-success">{{ searchStats.found.toLocaleString() }}</strong></span>
+          <span>{{ t.messages.searchScanned }} <strong>{{ searchStats.scannedMessages.toLocaleString() }}</strong></span>
+          <span>{{ t.messages.searchScannedBytes }} <strong>{{ formatScannedBytes(searchStats.scannedBytes) }}</strong></span>
+          <span>{{ t.messages.searchPartitionsCompleted }} <strong>{{ searchStats.partitionsCompleted }}/{{ searchStats.partitionsTotal }}</strong></span>
+          <span v-if="loading && searchScanTarget > 0" class="text-info">
+            {{ t.messages.searchBatchProgress }} {{ currentSearchProgress.scanned_messages.toLocaleString() }}/{{ searchScanTarget.toLocaleString() }}
+          </span>
+        </div>
+        <div v-if="loading && searchScanTarget > 0" class="w-full bg-base-300 rounded-full h-1 overflow-hidden">
+          <div class="bg-info h-full rounded-full transition-all duration-200" :style="{ width: searchBatchPercent + '%' }"></div>
+        </div>
+        <div v-if="!searchSessionMatchesInputs" class="text-warning">
+          {{ t.messages.searchConditionsChanged }}
+        </div>
+        <div v-if="!searchSession.complete" class="text-warning/90">
+          {{ t.messages.searchPartialHint }}
+        </div>
+        <div v-if="searchSession.retentionTruncated" class="text-warning">
+          {{ t.messages.searchRetentionTruncated }}
+        </div>
+      </template>
+    </div>
+
     <!-- 状态栏 -->
     <div class="status-bar flex items-center justify-between px-3 py-1 text-xs border-b border-base-300 bg-base-200/50">
       <div class="flex items-center gap-2">
@@ -333,7 +395,7 @@
           <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-8 h-8 opacity-50 mb-2">
             <path stroke-linecap="round" stroke-linejoin="round" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 0v3.75m-16.5-3.75v3.75m16.5 0v3.75C20.25 16.153 16.556 18 12 18s-8.25-1.847-8.25-4.125v-3.75m16.5 0c0 2.278-3.694-4.125-8.25-4.125s-8.25-1.847-8.25-4.125" />
           </svg>
-          <span>{{ t.messages.noMessages }}</span>
+          <span>{{ emptyMessagesText }}</span>
         </div>
       </div>
 
@@ -375,7 +437,7 @@
           <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-8 h-8 opacity-50 mb-2">
             <path stroke-linecap="round" stroke-linejoin="round" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 0v3.75m-16.5-3.75v3.75m16.5 0v3.75C20.25 16.153 16.556 18 12 18s-8.25-1.847-8.25-4.125v-3.75m16.5 0c0 2.278-3.694-4.125-8.25-4.125s-8.25-1.847-8.25-4.125" />
           </svg>
-          <span>{{ t.messages.noMessages }}</span>
+          <span>{{ emptyMessagesText }}</span>
         </div>
       </div>
     </div>
@@ -530,7 +592,12 @@ import { ref, computed, onMounted, onUnmounted, watch, shallowRef, nextTick, rea
 import { useRoute, useRouter } from 'vue-router';
 import { RecycleScroller } from 'vue-virtual-scroller';
 import { apiClient } from '@/api/client';
-import type { StreamHandle } from '@/api/client';
+import type {
+  StreamHandle,
+  MessageSearchProgress,
+  MessageSearchCompletion,
+  MessageSearchStopReason,
+} from '@/api/client';
 import { useToast } from '@/composables/useToast';
 import { useLanguageStore } from '@/stores/language';
 import { useCanGoBack } from '@/composables/useCanGoBack';
@@ -563,6 +630,35 @@ interface Message {
   uid: string;        // 唯一 ID，用于虚拟滚动
   vt?: boolean;       // value 被截断（可用 message.get 拉取完整内容）
 }
+
+/// 一个关键词搜索会话跨多个流式请求存活，游标和统计只在完整批次结束后推进。
+interface SearchSession {
+  signature: string;
+  fetchMode: 'newest' | 'oldest';
+  hasTimeFilter: boolean;
+  nextCursor?: unknown;
+  complete: boolean;
+  hasMore: boolean;
+  stopReason: MessageSearchStopReason | null;
+  retentionTruncated: boolean;
+  resultBudget: number;
+  remainingResults: number;
+  scannedMessages: number;
+  scannedBytes: number;
+  matchedMessages: number;
+  partitionsCompleted: number;
+  partitionsTotal: number;
+  elapsedMs: number;
+}
+
+const EMPTY_SEARCH_PROGRESS = (): MessageSearchProgress => ({
+  scanned_messages: 0,
+  scanned_bytes: 0,
+  matched_messages: 0,
+  partitions_completed: 0,
+  partitions_total: 0,
+  elapsed_ms: 0,
+});
 
 // Props - 从父组件接收 cluster 和 topic
 const props = defineProps<{
@@ -777,6 +873,113 @@ let hasNewData = false;
 // 加载超时保护定时器
 let loadingTimeoutId: ReturnType<typeof setTimeout> | null = null;
 
+// 关键词搜索会话。普通浏览不会创建该会话，因此原有查询、排序和导出路径保持不变。
+const searchSession = ref<SearchSession | null>(null);
+const currentSearchProgress = ref<MessageSearchProgress>(EMPTY_SEARCH_PROGRESS());
+const searchScanTarget = ref(0);
+let autoContinue = false;
+let searchRunId = 0;
+let cancelActiveSearchBatch: (() => void) | null = null;
+let searchMessageIds = new Set<string>();
+
+function currentSearchSignature(): string {
+  return JSON.stringify({
+    cluster: selectedCluster.value,
+    topic: selectedTopic.value,
+    partition: selectedPartition.value,
+    fetchMode: fetchMode.value,
+    maxMessages: maxMessages.value,
+    keyword: searchKeyword.value.trim(),
+    searchIn: searchIn.value,
+    startTime: filters.startTime,
+    endTime: filters.endTime,
+  });
+}
+
+function resetSearchSession() {
+  autoContinue = false;
+  searchSession.value = null;
+  currentSearchProgress.value = EMPTY_SEARCH_PROGRESS();
+  searchScanTarget.value = 0;
+  searchMessageIds = new Set<string>();
+}
+
+const searchSessionMatchesInputs = computed(() => {
+  return !!searchSession.value && searchSession.value.signature === currentSearchSignature();
+});
+
+const hasInputTimeFilter = computed(() => !!filters.startTime || !!filters.endTime);
+const fullScanUsesTimeRange = computed(() => {
+  if (searchSessionMatchesInputs.value && searchSession.value) {
+    return searchSession.value.hasTimeFilter;
+  }
+  return hasInputTimeFilter.value;
+});
+
+const continueSearchLabel = computed(() => {
+  return searchSession.value?.fetchMode === 'oldest'
+    ? t.value.messages.continueSearchNewer
+    : t.value.messages.continueSearchOlder;
+});
+
+const canContinueSearch = computed(() => {
+  return !loading.value
+    && !!selectedCluster.value
+    && !!selectedTopic.value
+    && !!searchKeyword.value.trim()
+    && searchSessionMatchesInputs.value
+    && !!searchSession.value?.hasMore;
+});
+
+const canScanAll = computed(() => {
+  if (loading.value || !selectedCluster.value || !selectedTopic.value || !searchKeyword.value.trim()) {
+    return false;
+  }
+  return !searchSessionMatchesInputs.value || !!searchSession.value?.hasMore;
+});
+
+const searchStats = computed(() => {
+  const session = searchSession.value;
+  if (!session) {
+    return { found: 0, scannedMessages: 0, scannedBytes: 0, partitionsCompleted: 0, partitionsTotal: 0 };
+  }
+  const progress = loading.value ? currentSearchProgress.value : EMPTY_SEARCH_PROGRESS();
+  return {
+    found: loading.value
+      ? session.matchedMessages + progress.matched_messages
+      : messages.value.length,
+    scannedMessages: session.scannedMessages + progress.scanned_messages,
+    scannedBytes: session.scannedBytes + progress.scanned_bytes,
+    partitionsCompleted: loading.value
+      ? Math.max(session.partitionsCompleted, progress.partitions_completed)
+      : session.partitionsCompleted,
+    partitionsTotal: loading.value
+      ? (progress.partitions_total || session.partitionsTotal)
+      : session.partitionsTotal,
+  };
+});
+
+const searchBatchPercent = computed(() => {
+  if (!searchScanTarget.value) return 0;
+  return Math.min(100, (currentSearchProgress.value.scanned_messages / searchScanTarget.value) * 100);
+});
+
+const emptyMessagesText = computed(() => {
+  const session = searchSession.value;
+  if (!session) return t.value.messages.noMessages;
+  return session.complete
+    ? t.value.messages.searchNoMatchesComplete
+    : t.value.messages.searchNoMatchesPartial;
+});
+
+function formatScannedBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  const unitIndex = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const value = bytes / Math.pow(1024, unitIndex);
+  return `${value.toFixed(unitIndex === 0 ? 0 : value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${units[unitIndex]}`;
+}
+
 // 重置状态
 function resetMessageState() {
   pendingMessages = [];
@@ -921,6 +1124,7 @@ function handleTopicDeleted(cluster: string, topic: string) {
   window.dispatchEvent(new CustomEvent('topic-deleted', { detail: { cluster, topic } }));
   // 如果删除的是当前正在查看的 topic，清空右侧界面
   if (cluster === selectedCluster.value && topic === selectedTopic.value) {
+    resetSearchSession();
     selectedTopic.value = '';
     messages.value = [];
     selectedMessage.value = null;
@@ -966,35 +1170,370 @@ async function recordHistory() {
   }
 }
 
-async function queryMessages() {
-  console.log('[MessageQueryTool] queryMessages called, canQuery:', canQuery.value, 'isAborted:', isAborted);
-  if (!canQuery.value) return;
+async function startNewSearch(scanAll: boolean) {
+  if (loading.value || !selectedCluster.value || !selectedTopic.value || !searchKeyword.value.trim()) return;
+  if (!validateQueryTimeFilters()) return;
 
-  // 验证时间格式
+  stopQuery();
+  resetSearchSession();
+  resetMessageState();
+  messages.value = [];
+  selectedMessage.value = null;
+  error.value = '';
+  isAborted = false;
+
+  const partitionCount = selectedPartition.value === 'all'
+    ? Math.max(1, partitions.value.length)
+    : 1;
+  const batchSize = Math.max(1, Number(maxMessages.value) || 100);
+  const resultBudget = Math.min(5000, batchSize * partitionCount);
+  const session: SearchSession = {
+    signature: currentSearchSignature(),
+    fetchMode: fetchMode.value,
+    hasTimeFilter: hasInputTimeFilter.value,
+    complete: false,
+    hasMore: true,
+    stopReason: null,
+    retentionTruncated: false,
+    resultBudget,
+    remainingResults: resultBudget,
+    scannedMessages: 0,
+    scannedBytes: 0,
+    matchedMessages: 0,
+    partitionsCompleted: 0,
+    partitionsTotal: partitionCount,
+    elapsedMs: 0,
+  };
+  searchSession.value = session;
+  await executeSearch(searchSession.value!, scanAll);
+}
+
+function buildSearchParams(session: SearchSession): any {
+  const params: Record<string, unknown> = {
+    max_messages: Math.max(1, Number(maxMessages.value) || 100),
+    fetchMode: session.fetchMode,
+    sort: session.fetchMode === 'newest' ? 'desc' : 'asc',
+    search: searchKeyword.value.trim(),
+    search_in: searchIn.value,
+    // 首批严格保持“每分区最新 N 条”的快速搜索；续扫扩大窗口以减少请求数。
+    scan_batch_size: session.nextCursor === undefined
+      ? Math.max(1, Number(maxMessages.value) || 100)
+      : Math.max(1000, Number(maxMessages.value) || 100),
+    max_scan_bytes: 64 * 1024 * 1024,
+    max_scan_duration_ms: 10000,
+    // max_results 是整个会话的剩余预算，而不是每批重新发放的额度。
+    max_results: session.remainingResults,
+  };
+  if (session.nextCursor !== undefined) {
+    params.search_cursor = session.nextCursor;
+  }
+  if (selectedPartition.value !== 'all') {
+    params.partition = selectedPartition.value;
+  } else if (partitions.value.length > 0) {
+    params.partitions = partitions.value;
+  }
   if (filters.startTime) {
     const startDate = parseDateTime(filters.startTime);
-    if (!startDate) {
-      showError(`${t.value.messages.startTime} ${t.value.toast.invalidFormat}`);
-      return;
-    }
+    if (startDate) params.start_time = startDate.getTime();
   }
   if (filters.endTime) {
     const endDate = parseDateTime(filters.endTime);
-    if (!endDate) {
-      showError(`${t.value.messages.endTime} ${t.value.toast.invalidFormat}`);
-      return;
+    if (endDate) params.end_time = endDate.getTime();
+  }
+  return params;
+}
+
+function runSearchBatch(
+  session: SearchSession,
+  runStartedAt: number,
+): Promise<MessageSearchCompletion | null> {
+  return new Promise((resolve) => {
+    currentRequestId++;
+    const requestId = currentRequestId;
+    let settled = false;
+    // 游标只在上批 complete 后推进，因此取消/失败时必须回滚本批已展示结果，
+    // 否则续扫重试会造成统计和结果预算重复扣减（界面去重并不能修正预算）。
+    const batchInitialMessageCount = messages.value.length;
+    const batchInitialMessageIds = new Set(searchMessageIds);
+
+    const clearBatchTimeout = () => {
+      if (loadingTimeoutId) {
+        clearTimeout(loadingTimeoutId);
+        loadingTimeoutId = null;
+      }
+    };
+    const finish = (result: MessageSearchCompletion | null) => {
+      if (settled) return;
+      settled = true;
+      clearBatchTimeout();
+      if (result === null) {
+        pendingMessages = [];
+        messages.value = messages.value.slice(0, batchInitialMessageCount);
+        searchMessageIds = batchInitialMessageIds;
+        if (selectedMessage.value && !searchMessageIds.has(selectedMessage.value.uid)) {
+          selectedMessage.value = null;
+        }
+      }
+      if (cancelActiveSearchBatch === cancel) {
+        cancelActiveSearchBatch = null;
+      }
+      resolve(result);
+    };
+    const cancel = () => finish(null);
+    cancelActiveSearchBatch = cancel;
+
+    // 搜索总是追加；新搜索已在 startNewSearch 中明确清空旧结果。
+    pendingMessages = [];
+    hasNewData = true;
+    currentSearchProgress.value = EMPTY_SEARCH_PROGRESS();
+    searchScanTarget.value = 0;
+    streamingProgress.value = { received: 0, total: 0, isStreaming: false, filtered: true };
+
+    // 每个批次独立设置保护超时；自动全量扫描没有整个会话的 90 秒上限。
+    loadingTimeoutId = setTimeout(() => {
+      if (requestId !== currentRequestId || settled) return;
+      if (searchSession.value === session) {
+        session.stopReason = 'timeout';
+        error.value = t.value.messages.queryTimeout;
+      }
+      stopQuery();
+      finish(null);
+    }, 90000);
+
+    try {
+      currentAbortController = apiClient.getMessagesStream(
+        selectedCluster.value,
+        selectedTopic.value,
+        buildSearchParams(session),
+        {
+          onStart: (data) => {
+            if (requestId !== currentRequestId || isAborted || settled) return;
+            searchScanTarget.value = data.scan_target || 0;
+            streamingProgress.value = {
+              received: 0,
+              total: data.total_target,
+              isStreaming: true,
+              filtered: true,
+            };
+            if (data.partitions > 0) {
+              currentSearchProgress.value.partitions_total = data.partitions;
+            }
+          },
+          onBatch: (newMessages, progress, total) => {
+            if (requestId !== currentRequestId || isAborted || settled) return;
+            streamingProgress.value.received = progress;
+            streamingProgress.value.total = total;
+            lastQueryTime.value = Math.round(performance.now() - runStartedAt);
+            for (const msg of newMessages) {
+              const uid = `${msg.partition}-${msg.offset}`;
+              // 游标续扫或取消重试可能重叠，按 partition-offset 全局去重。
+              if (searchMessageIds.has(uid)) continue;
+              searchMessageIds.add(uid);
+              pendingMessages.push({
+                p: msg.partition,
+                o: msg.offset,
+                k: msg.key || '',
+                v: msg.value || '',
+                ts: msg.timestamp || null,
+                uid,
+                vt: msg.value_truncated || undefined,
+              });
+            }
+            scheduleUpdate();
+          },
+          onProgress: (progress) => {
+            if (requestId !== currentRequestId || isAborted || settled) return;
+            // 仅更新当前批；展示时再加上已完成批次的累计值。
+            currentSearchProgress.value = { ...progress };
+            lastQueryTime.value = Math.round(performance.now() - runStartedAt);
+          },
+          onComplete: (data) => {
+            if (requestId !== currentRequestId || isAborted || settled) {
+              finish(null);
+              return;
+            }
+            if (updateTimer) {
+              clearTimeout(updateTimer);
+              updateTimer = null;
+            }
+            mergePendingMessages(true);
+            streamingProgress.value.isStreaming = false;
+            currentAbortController = null;
+            lastQueryTime.value = Math.round(performance.now() - runStartedAt);
+
+            const summary = data.search;
+            if (!summary || searchSession.value !== session) {
+              finish(null);
+              return;
+            }
+
+            // complete 中的扫描值也是本批次值，只在这里结算一次。
+            session.scannedMessages += summary.scanned_messages;
+            session.scannedBytes += summary.scanned_bytes;
+            session.matchedMessages += summary.matched_messages;
+            session.partitionsCompleted = summary.partitions_completed;
+            session.partitionsTotal = summary.partitions_total;
+            session.elapsedMs += summary.elapsed_ms;
+            session.remainingResults = Math.max(0, session.remainingResults - summary.matched_messages);
+            session.nextCursor = summary.next_cursor;
+            session.complete = summary.complete;
+            session.hasMore = summary.has_more;
+            session.stopReason = summary.stop_reason;
+            session.retentionTruncated ||= summary.retention_truncated;
+            currentSearchProgress.value = EMPTY_SEARCH_PROGRESS();
+            searchScanTarget.value = 0;
+            finish(summary);
+          },
+          onError: (err) => {
+            if (requestId !== currentRequestId || isAborted || settled) {
+              finish(null);
+              return;
+            }
+            error.value = err;
+            if (updateTimer) {
+              clearTimeout(updateTimer);
+              updateTimer = null;
+            }
+            mergePendingMessages(true);
+            streamingProgress.value.isStreaming = false;
+            currentAbortController = null;
+            currentSearchProgress.value = EMPTY_SEARCH_PROGRESS();
+            searchScanTarget.value = 0;
+            finish(null);
+          },
+        },
+      );
+    } catch (e: any) {
+      if (!isAborted) {
+        error.value = e?.message || t.value.messages.queryFailed;
+        streamingProgress.value.isStreaming = false;
+      }
+      finish(null);
+    }
+  });
+}
+
+async function executeSearch(session: SearchSession, scanAll: boolean) {
+  const runId = ++searchRunId;
+  const runStartedAt = performance.now();
+  autoContinue = scanAll;
+  loading.value = true;
+  error.value = '';
+  isAborted = false;
+
+  try {
+    // 手动模式执行且仅执行一批；全量模式仅跨越普通扫描预算。
+    while (searchSession.value === session && session.hasMore && runId === searchRunId
+      && searchSessionMatchesInputs.value) {
+      if (session.remainingResults <= 0) {
+        session.stopReason = 'result_limit';
+        autoContinue = false;
+        break;
+      }
+      const summary = await runSearchBatch(session, runStartedAt);
+      if (!summary || runId !== searchRunId || isAborted) break;
+      if (!autoContinue) break;
+      if (summary.complete || !summary.has_more) {
+        autoContinue = false;
+        break;
+      }
+      if (summary.stop_reason === 'result_limit' || summary.stop_reason === 'timeout') {
+        autoContinue = false;
+        break;
+      }
+      // metadata/offset 解析可能耗尽时间预算。没有取得任何进展时暂停，
+      // 避免全量任务不断创建新批次并永久空转。
+      if (summary.stop_reason === 'time_budget' && summary.scanned_messages === 0) {
+        session.stopReason = 'timeout';
+        error.value = t.value.messages.searchNoProgressPaused;
+        autoContinue = false;
+        break;
+      }
+      if (!['batch_complete', 'message_budget', 'byte_budget', 'time_budget'].includes(summary.stop_reason)) {
+        autoContinue = false;
+        break;
+      }
+    }
+  } finally {
+    if (runId === searchRunId) {
+      autoContinue = false;
+      loading.value = false;
+      streamingProgress.value.isStreaming = false;
+      currentAbortController = null;
+      currentSearchProgress.value = EMPTY_SEARCH_PROGRESS();
+      searchScanTarget.value = 0;
+      if (loadingTimeoutId) {
+        clearTimeout(loadingTimeoutId);
+        loadingTimeoutId = null;
+      }
     }
   }
+}
 
-  // 验证时间范围
+async function continueSearchManually() {
+  if (loading.value || !searchSession.value) return;
+  if (!searchSessionMatchesInputs.value) {
+    await startNewSearch(false);
+    return;
+  }
+  const session = searchSession.value;
+  if (!session.hasMore) return;
+  if (session.stopReason === 'result_limit' || session.remainingResults <= 0) {
+    session.remainingResults += session.resultBudget;
+  }
+  await executeSearch(session, false);
+}
+
+async function scanAllMessages() {
+  if (!canScanAll.value) return;
+  const confirmation = fullScanUsesTimeRange.value
+    ? t.value.messages.scanSelectedRangeConfirm
+    : t.value.messages.scanAllConfirm;
+  if (!window.confirm(confirmation)) return;
+
+  if (searchSessionMatchesInputs.value && searchSession.value?.hasMore) {
+    const session = searchSession.value;
+    // 点击全量扫描本身是一次手动补充预算；后续再次触及上限仍必须暂停。
+    if (session.stopReason === 'result_limit' || session.remainingResults <= 0) {
+      session.remainingResults += session.resultBudget;
+    }
+    await executeSearch(session, true);
+  } else {
+    await startNewSearch(true);
+  }
+}
+
+function validateQueryTimeFilters(): boolean {
+  if (filters.startTime && !parseDateTime(filters.startTime)) {
+    showError(`${t.value.messages.startTime} ${t.value.toast.invalidFormat}`);
+    return false;
+  }
+  if (filters.endTime && !parseDateTime(filters.endTime)) {
+    showError(`${t.value.messages.endTime} ${t.value.toast.invalidFormat}`);
+    return false;
+  }
   if (filters.startTime && filters.endTime) {
     const startDate = parseDateTime(filters.startTime);
     const endDate = parseDateTime(filters.endTime);
     if (startDate && endDate && startDate > endDate) {
       showError(`${t.value.messages.startTime} ${t.value.common.cannotBeGreaterThan} ${t.value.messages.endTime}`);
-      return;
+      return false;
     }
   }
+  return true;
+}
+
+async function queryMessages() {
+  console.log('[MessageQueryTool] queryMessages called, canQuery:', canQuery.value, 'isAborted:', isAborted);
+  if (!canQuery.value || !validateQueryTimeFilters()) return;
+
+  // 带关键词时进入可续扫搜索会话；无关键词仍走原有普通浏览流程。
+  if (searchKeyword.value.trim()) {
+    await startNewSearch(false);
+    return;
+  }
+
+  resetSearchSession();
 
   // 取消上一次的请求
   stopQuery();
@@ -1163,6 +1702,10 @@ async function queryMessages() {
 
 function stopQuery() {
   console.log('[MessageQueryTool] stopQuery called, isAborted:', isAborted, 'currentAbortController:', currentAbortController);
+  // 停止必须同时中断自动续扫，但保留搜索会话、游标和已经展示的结果。
+  autoContinue = false;
+  searchRunId++;
+  const preserveSearchResults = !!searchSession.value;
   // 取消 SSE 请求
   if (currentAbortController) {
     currentAbortController.abort();
@@ -1178,13 +1721,23 @@ function stopQuery() {
     clearTimeout(loadingTimeoutId);
     loadingTimeoutId = null;
   }
-  // 清除待处理的消息缓存
-  pendingMessages = [];
   // 清除定时器
   if (updateTimer) {
     clearTimeout(updateTimer);
     updateTimer = null;
   }
+  if (preserveSearchResults) {
+    // 先合并已到前端的数据；runSearchBatch 的取消钩子随后会回滚整个未完成批次，
+    // 仅保留最后 complete 游标对应的结果。
+    mergePendingMessages(true);
+  } else {
+    pendingMessages = [];
+  }
+  currentSearchProgress.value = EMPTY_SEARCH_PROGRESS();
+  searchScanTarget.value = 0;
+  // 解锁等待 complete 的搜索 Promise；abort 后后端不会再发送终态事件。
+  cancelActiveSearchBatch?.();
+  cancelActiveSearchBatch = null;
   // 重置流式进度
   streamingProgress.value = { received: 0, total: 0, isStreaming: false };
   // 设置取消标志（放在最后，阻止后续回调）
@@ -1705,6 +2258,7 @@ onMounted(async () => {
 // 监听 props 变化
 watch(() => props.cluster, async (newCluster, oldCluster) => {
   if (newCluster && newCluster !== selectedCluster.value) {
+    resetSearchSession();
     // 如果当前处于取消状态，不执行查询
     if (isAborted) {
       console.log('[Watch] cluster: skipped due to isAborted');
@@ -1723,6 +2277,7 @@ watch(() => props.cluster, async (newCluster, oldCluster) => {
 
 watch(() => props.topic, async (newTopic, oldTopic) => {
   if (newTopic && newTopic !== selectedTopic.value) {
+    resetSearchSession();
     // 如果当前处于取消状态，不执行查询
     if (isAborted) {
       console.log('[Watch] topic: skipped due to isAborted');

@@ -281,6 +281,27 @@ export interface Translation {
     confirmDeleteTopic: string;
     deleteTopic: string;
     topicDeleted: string;
+    continueSearchOlder: string;
+    continueSearchNewer: string;
+    scanAllRetained: string;
+    scanSelectedRange: string;
+    searchByTimeRange: string;
+    scanAllConfirm: string;
+    scanSelectedRangeConfirm: string;
+    searchFound: string;
+    searchScanned: string;
+    searchScannedBytes: string;
+    searchPartitionsCompleted: string;
+    searchBatchProgress: string;
+    searchPartialHint: string;
+    searchNoMatchesComplete: string;
+    searchNoMatchesPartial: string;
+    searchRetentionTruncated: string;
+    searchResultLimitReached: string;
+    searchTimeoutPaused: string;
+    searchRangeComplete: string;
+    searchConditionsChanged: string;
+    searchNoProgressPaused: string;
   };
   consumerGroups: {
     title: string;
@@ -981,7 +1002,7 @@ export const translations: Record<Language, Translation> = {
       fetchMode: '获取模式',
       oldest: '最早',
       newest: '最新',
-      maxMessages: '最大消息数',
+      maxMessages: '每分区消息数（搜索首批扫描数及每批匹配上限）',
       perPartition: '每分区',
       startTime: '开始时间',
       endTime: '结束时间',
@@ -1048,10 +1069,31 @@ export const translations: Record<Language, Translation> = {
       hour: '时',
       day: '天',
       queryTimeout: '查询超时，请重试',
-      exportTip: '查询数量为每分区的消息数量，条件过滤在查询数据后进行',
+      exportTip: '导出当前已加载消息；普通查询数量为每分区返回上限，关键词搜索按批扫描',
       confirmDeleteTopic: '确定要删除主题 "{topic}" 吗？此操作不可撤销',
       deleteTopic: '删除主题',
       topicDeleted: '主题已删除',
+      continueSearchOlder: '继续搜索更早',
+      continueSearchNewer: '继续搜索更晚',
+      scanAllRetained: '扫描全部保留消息',
+      scanSelectedRange: '扫描所选范围',
+      searchByTimeRange: '按时间范围搜索',
+      scanAllConfirm: '将分批扫描 Topic 中全部保留消息，可能持续较长时间并产生大量磁盘和网络读取。确定继续吗？',
+      scanSelectedRangeConfirm: '将分批扫描所选时间范围内的全部保留消息，可能持续较长时间并产生大量磁盘和网络读取。确定继续吗？',
+      searchFound: '已找到',
+      searchScanned: '累计扫描消息',
+      searchScannedBytes: '累计扫描字节',
+      searchPartitionsCompleted: '完成分区',
+      searchBatchProgress: '本批扫描',
+      searchPartialHint: '当前结果仅覆盖已扫描范围，不表示整个 Topic 没有其他匹配；可能还有更多结果。',
+      searchNoMatchesComplete: '已扫描所选范围内全部保留消息，无匹配',
+      searchNoMatchesPartial: '本次扫描范围无匹配，可继续搜索',
+      searchRetentionTruncated: '部分旧消息可能因保留策略被清理，搜索结果可能不包含这些消息。',
+      searchResultLimitReached: '已达到结果数量预算，搜索已暂停；继续搜索将补充相同预算。',
+      searchTimeoutPaused: '搜索超时并已暂停，已完成的批次和游标已保留。',
+      searchRangeComplete: '所选范围已全部扫描',
+      searchConditionsChanged: '搜索条件已修改；请重新查询，或点击全量扫描按新条件开始。',
+      searchNoProgressPaused: '本批扫描未取得进展，已暂停自动搜索。请检查集群连接或稍后重试。',
     },
     consumerGroups: {
       title: '消费者组',
@@ -1419,8 +1461,8 @@ export const translations: Record<Language, Translation> = {
       messagesMode: { title: '查询模式', desc: '选择从最新消息或最早消息开始查询。' },
       messagesTimeFilter: { title: '高级筛选', desc: '按时间范围过滤消息，支持手动输入时间或选择快捷时间范围。' },
       messagesTimePresets: { title: '快捷时间范围', desc: '快速选择最近 5 分钟、15 分钟、30 分钟、1 小时或 1 天的消息范围。' },
-      messagesCount: { title: '查询数量', desc: '设置每次查询每个分区返回的最大消息数量。' },
-      messagesQuery: { title: '执行查询', desc: '从 Kafka 查询消息，每分区数据返回后，再按查询条件过滤数据并展示结果。' },
+      messagesCount: { title: '查询数量', desc: '普通查询设置每分区返回上限；关键词搜索同时作为首批扫描数和每批每分区匹配上限。' },
+      messagesQuery: { title: '执行查询', desc: '从 Kafka 查询消息。关键词搜索按预算分批扫描，可继续搜索或扫描全部保留消息。' },
       messagesSend: { title: '发送消息', desc: '打开消息发送弹窗，可向当前主题发送新消息。' },
       messagesExport: { title: '导出消息', desc: '将查询到的消息导出为 JSON 文件保存到本地。' },
       messagesMore: { title: '更多操作', desc: '查看发送历史、消费者组和删除主题等更多操作。' },
@@ -1750,7 +1792,7 @@ export const translations: Record<Language, Translation> = {
       fetchMode: 'Fetch Mode',
       oldest: 'Oldest',
       newest: 'Newest',
-      maxMessages: 'Max Messages',
+      maxMessages: 'Messages per partition (initial search scan and match limit per batch)',
       perPartition: 'Per Partition',
       startTime: 'Start Time',
       endTime: 'End Time',
@@ -1817,10 +1859,31 @@ export const translations: Record<Language, Translation> = {
       hour: 'hr',
       day: 'day',
       queryTimeout: 'Query timeout, please try again',
-      exportTip: 'Query count is per partition, filtering is applied after fetching',
+      exportTip: 'Export loaded messages; normal queries limit results per partition, keyword searches scan in batches',
       confirmDeleteTopic: 'Are you sure you want to delete topic "{topic}"? This action cannot be undone',
       deleteTopic: 'Delete Topic',
       topicDeleted: 'Topic deleted successfully',
+      continueSearchOlder: 'Continue searching older',
+      continueSearchNewer: 'Continue searching newer',
+      scanAllRetained: 'Scan all retained messages',
+      scanSelectedRange: 'Scan selected range',
+      searchByTimeRange: 'Search by time range',
+      scanAllConfirm: 'This will scan all retained messages in the Topic in batches. It may take a long time and cause substantial disk and network reads. Continue?',
+      scanSelectedRangeConfirm: 'This will scan all retained messages in the selected time range in batches. It may take a long time and cause substantial disk and network reads. Continue?',
+      searchFound: 'Found',
+      searchScanned: 'Messages scanned',
+      searchScannedBytes: 'Bytes scanned',
+      searchPartitionsCompleted: 'Partitions completed',
+      searchBatchProgress: 'Current batch',
+      searchPartialHint: 'Results only cover the scanned range. This does not mean the whole Topic has no other matches; more results may exist.',
+      searchNoMatchesComplete: 'Scanned all retained messages in the selected range; no matches',
+      searchNoMatchesPartial: 'No matches in this scan; continue searching to scan more',
+      searchRetentionTruncated: 'Some older messages may have been removed by the retention policy and may be absent from these results.',
+      searchResultLimitReached: 'Result budget reached and search paused. Continuing adds the same budget again.',
+      searchTimeoutPaused: 'Search timed out and paused. Completed batches and the cursor were preserved.',
+      searchRangeComplete: 'Selected range fully scanned',
+      searchConditionsChanged: 'Search conditions changed. Run a new query, or start a full scan with the new conditions.',
+      searchNoProgressPaused: 'This batch made no progress. Automatic search paused; check the cluster connection or try again later.',
     },
     consumerGroups: {
       title: 'Consumer Groups',
@@ -2188,8 +2251,8 @@ export const translations: Record<Language, Translation> = {
       messagesMode: { title: 'Query Mode', desc: 'Choose whether to start from the newest or oldest messages.' },
       messagesTimeFilter: { title: 'Advanced Filter', desc: 'Filter messages by time range. Supports manual time input or quick time range presets.' },
       messagesTimePresets: { title: 'Quick Time Range', desc: 'Quickly select recent time ranges: 5 minutes, 15 minutes, 30 minutes, 1 hour, or 1 day.' },
-      messagesCount: { title: 'Message Count', desc: 'Set the maximum number of messages to return per partition per query.' },
-      messagesQuery: { title: 'Execute Query', desc: 'Fetch messages from Kafka. After per-partition data returns, filter results by query conditions and display.' },
+      messagesCount: { title: 'Message Count', desc: 'For browsing, limits results per partition. For keyword search, also sets the initial scan size and per-partition match limit per batch.' },
+      messagesQuery: { title: 'Execute Query', desc: 'Fetch messages from Kafka. Keyword searches scan within budgets in batches and can resume or scan all retained messages.' },
       messagesSend: { title: 'Send Message', desc: 'Open the message send dialog to publish new messages to the current topic.' },
       messagesExport: { title: 'Export Messages', desc: 'Export queried messages as a JSON file saved locally.' },
       messagesMore: { title: 'More Actions', desc: 'Access more operations like sent history, consumer groups, and topic deletion.' },

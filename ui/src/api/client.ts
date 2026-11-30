@@ -24,6 +24,41 @@ interface StreamEvent {
   data: any;
 }
 
+/// 关键词搜索的单批次扫描进度。
+export interface MessageSearchProgress {
+  scanned_messages: number;
+  scanned_bytes: number;
+  matched_messages: number;
+  partitions_completed: number;
+  partitions_total: number;
+  elapsed_ms: number;
+}
+
+export type MessageSearchStopReason =
+  | 'complete'
+  | 'batch_complete'
+  | 'message_budget'
+  | 'byte_budget'
+  | 'time_budget'
+  | 'result_limit'
+  | 'timeout'
+  | 'cancelled'
+  | 'client_closed';
+
+/// complete 事件中的搜索统计均为本批次值；游标用于下一批续扫。
+export interface MessageSearchCompletion extends MessageSearchProgress {
+  complete: boolean;
+  has_more: boolean;
+  next_cursor?: unknown;
+  stop_reason: MessageSearchStopReason;
+  retention_truncated: boolean;
+}
+
+export interface MessagesStreamComplete {
+  actual_total: number;
+  search?: MessageSearchCompletion | null;
+}
+
 /// 流式查询句柄（替代原 AbortController，abort 通过 IPC 取消后端查询）
 export interface StreamHandle {
   abort(): void;
@@ -465,11 +500,24 @@ class ApiClient {
       start_time?: number;
       end_time?: number;
       fetchMode?: 'oldest' | 'newest';
+      search_cursor?: unknown;
+      scan_batch_size?: number;
+      max_scan_messages?: number;
+      max_results?: number;
+      max_scan_bytes?: number;
+      max_scan_duration_ms?: number;
     },
     callbacks?: {
-      onStart?: (data: { partitions: number; total_target: number; has_filter?: boolean }) => void;
+      onStart?: (data: {
+        partitions: number;
+        total_target: number;
+        has_filter?: boolean;
+        search_mode?: boolean;
+        scan_target?: number | null;
+      }) => void;
       onBatch?: (messages: import('@/types/api').MessageRecord[], progress: number, total: number) => void;
-      onComplete?: (data?: { actual_total?: number }) => void;
+      onProgress?: (data: MessageSearchProgress) => void;
+      onComplete?: (data: MessagesStreamComplete) => void;
       onError?: (error: string) => void;
     }
   ): StreamHandle {
@@ -497,6 +545,9 @@ class ApiClient {
         case 'batch':
           totalMessagesReceived += parsed.messages?.length || 0;
           callbacks?.onBatch?.(parsed.messages, parsed.progress, parsed.total);
+          break;
+        case 'progress':
+          callbacks?.onProgress?.(parsed);
           break;
         case 'complete':
           terminalReceived = true;
