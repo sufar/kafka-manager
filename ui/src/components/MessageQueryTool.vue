@@ -154,8 +154,8 @@
         <span v-else-if="searchSession?.stopReason === 'timeout'" class="text-warning">
           {{ t.messages.searchTimeoutPaused }}
         </span>
-        <span v-else-if="searchSession?.scanPaused" class="text-warning">
-          {{ t.messages.searchNoProgressPaused }}
+        <span v-else-if="loading && searchSession?.idleBatches" class="text-info">
+          {{ t.messages.searchWaitingForMessages }}
         </span>
         <span v-else-if="searchSession?.complete" class="text-success">
           {{ t.messages.searchRangeComplete }}
@@ -653,7 +653,7 @@ interface SearchSession {
   complete: boolean;
   hasMore: boolean;
   stopReason: MessageSearchStopReason | null;
-  scanPaused: boolean;
+  idleBatches: number;
   retentionTruncated: boolean;
   resultBudget: number;
   remainingResults: number;
@@ -1208,7 +1208,7 @@ async function startNewSearch(scanAll: boolean) {
     complete: false,
     hasMore: true,
     stopReason: null,
-    scanPaused: false,
+    idleBatches: 0,
     retentionTruncated: false,
     resultBudget,
     remainingResults: resultBudget,
@@ -1235,7 +1235,8 @@ function buildSearchParams(session: SearchSession): any {
       ? Math.max(1, Number(maxMessages.value) || 100)
       : Math.max(1000, Number(maxMessages.value) || 100),
     max_scan_bytes: 64 * 1024 * 1024,
-    max_scan_duration_ms: 10000,
+    // 连续空批次通常意味着 Broker 响应较慢；逐步延长本批时间，避免反复重建 consumer。
+    max_scan_duration_ms: session.idleBatches >= 2 ? 30000 : 10000,
     // max_results 是整个会话的剩余预算，而不是每批重新发放的额度。
     max_results: session.remainingResults,
   };
@@ -1432,13 +1433,12 @@ async function executeSearch(session: SearchSession, scanAll: boolean) {
   const runId = ++searchRunId;
   const runStartedAt = performance.now();
   autoContinue = scanAll;
-  session.scanPaused = false;
   loading.value = true;
   error.value = '';
   isAborted = false;
 
   try {
-    // 手动模式执行且仅执行一批；全量模式仅跨越普通扫描预算。
+    // 手动模式至少推进一个有效批次；全量模式跨越所有普通扫描预算。
     while (searchSession.value === session && session.hasMore && runId === searchRunId
       && searchSessionMatchesInputs.value) {
       if (session.remainingResults <= 0) {
@@ -1448,8 +1448,6 @@ async function executeSearch(session: SearchSession, scanAll: boolean) {
       }
       const summary = await runSearchBatch(session, runStartedAt);
       if (!summary || runId !== searchRunId || isAborted) break;
-      session.scanPaused = false;
-      if (!autoContinue) break;
       if (summary.complete || !summary.has_more) {
         autoContinue = false;
         break;
@@ -1458,13 +1456,20 @@ async function executeSearch(session: SearchSession, scanAll: boolean) {
         autoContinue = false;
         break;
       }
-      // 仅在游标确实没有推进时暂停。compact/空窗口可能 scanned_messages=0，
-      // 但后端完成窗口同样属于有效进展；已有结果不代表后续每批都必须命中。
-      if (summary.stop_reason === 'time_budget' && !summary.made_progress) {
-        session.scanPaused = true;
-        autoContinue = false;
-        break;
+      // time_budget 只是批次边界，不是错误。手动继续也必须跳过连续空批次，
+      // 否则每次点击都重新使用 10s 预算并停在同一窗口，累计扫描数永远不增长。
+      const idleBatch = !summary.made_progress
+        && (summary.stop_reason === 'time_budget' || summary.stop_reason === 'batch_complete');
+      if (idleBatch) {
+        session.idleBatches += 1;
+        const backoffMs = Math.min(3000, session.idleBatches * 500);
+        await new Promise<void>((resolve) => setTimeout(resolve, backoffMs));
+        if (runId !== searchRunId || isAborted) break;
+      } else {
+        session.idleBatches = 0;
       }
+      // 手动模式在得到有效推进后结束；空批次与全量模式一样自动退避续扫。
+      if (!autoContinue && !idleBatch) break;
       if (!['batch_complete', 'message_budget', 'byte_budget', 'time_budget'].includes(summary.stop_reason)) {
         autoContinue = false;
         break;

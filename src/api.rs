@@ -6543,6 +6543,36 @@ mod query_engine_tests {
     }
 
     #[test]
+    fn test_repeated_small_result_limits_cover_two_full_partitions() {
+        fn scan_partition() -> usize {
+            let mut cursor = PartitionSearchCursor::new(0, 4999, true);
+            let mut scanned = 0usize;
+            let (start, end) = plan_search_window(&mut cursor, 100, true).unwrap();
+            scanned += (end - start + 1) as usize;
+            complete_search_window(&mut cursor, true);
+
+            // 后续窗口宽 1000，但每批最多接受 100 个匹配，模拟每分区结果上限。
+            for _ in 0..1000 {
+                if cursor.done {
+                    return scanned;
+                }
+                let (_, window_end) = plan_search_window(&mut cursor, 1000, true).unwrap();
+                let batch_start = cursor.next_offset;
+                let last_scanned = (batch_start + 99).min(window_end);
+                scanned += (last_scanned - batch_start + 1) as usize;
+                cursor.next_offset = last_scanned.saturating_add(1);
+                if last_scanned == window_end {
+                    complete_search_window(&mut cursor, true);
+                }
+            }
+            panic!("cursor did not reach log start");
+        }
+
+        assert_eq!(scan_partition(), 5000);
+        assert_eq!(scan_partition() + scan_partition(), 10000);
+    }
+
+    #[test]
     fn test_search_options_split_scan_and_result_budgets() {
         let options = SearchOptions::from_body(&serde_json::json!({
             "scan_batch_size": 100,
