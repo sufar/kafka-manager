@@ -2445,6 +2445,8 @@ struct SearchQueryOutcome {
     scanned_messages: usize,
     scanned_bytes: u64,
     matched_messages: usize,
+    /// 本批是否真正消费了消息或完成了至少一个 offset 窗口；用于区分“暂时无消息”和“游标未推进”。
+    made_progress: bool,
     partitions_completed: usize,
     partitions_total: usize,
     stop_reason: &'static str,
@@ -2460,6 +2462,10 @@ struct QueryOutcome {
 struct CalculatedOffsets {
     ranges: HashMap<i32, TimeRangeInfo>,
     search_partitions: HashMap<i32, PartitionSearchCursor>,
+}
+
+fn search_batch_made_progress(scanned_messages: usize, completed_windows: usize) -> bool {
+    scanned_messages > 0 || completed_windows > 0
 }
 
 /// 查询类 consumer 的统一配置（流式/非流式/单条获取共用，避免多处复制导致配置漂移。
@@ -3237,6 +3243,9 @@ fn run_message_query(
         t_phase.elapsed(),
         active_count
     );
+    // 扫描预算只约束实际 Fetch/poll 阶段。metadata、offsets_for_times 和 assign 在慢集群上
+    // 可能超过 10s，不能把这些准备耗时算成“扫描零进展”；总时长仍受 MAX_QUERY_TIME_SECS 限制。
+    let scan_started_at = Instant::now();
 
     let search_term = params
         .search
@@ -3249,6 +3258,7 @@ fn run_message_query(
     let mut sent = 0usize;
     let mut matched_messages = 0usize;
     let mut scanned_messages = 0usize;
+    let mut completed_windows = 0usize;
     let mut total_bytes = 0u64;
     let mut stopped = false;
     let mut stop_reason: Option<&'static str> = None;
@@ -3274,6 +3284,7 @@ fn run_message_query(
         ($idx:expr) => {{
             if let Some(cursor) = states[$idx].search.as_mut() {
                 complete_search_window(cursor, newest);
+                completed_windows += 1;
             }
             mark_done!($idx);
         }};
@@ -3345,7 +3356,7 @@ fn run_message_query(
             }
         }
         if let Some(limit) = max_scan_duration {
-            if query_start.elapsed() >= limit {
+            if scan_started_at.elapsed() >= limit {
                 stop_reason = Some("time_budget");
                 break;
             }
@@ -3552,6 +3563,7 @@ fn run_message_query(
                 scanned_messages,
                 scanned_bytes: total_bytes,
                 matched_messages,
+                made_progress: search_batch_made_progress(scanned_messages, completed_windows),
                 partitions_completed,
                 partitions_total,
                 stop_reason: reason,
@@ -6545,6 +6557,14 @@ mod query_engine_tests {
         assert_eq!(options.max_scan_bytes, 4096);
         assert_eq!(options.max_scan_duration_ms, 2000);
         assert!(options.cursor.is_none());
+    }
+
+    #[test]
+    fn test_search_batch_progress_counts_completed_empty_windows() {
+        assert!(!search_batch_made_progress(0, 0));
+        assert!(search_batch_made_progress(1, 0));
+        // compact/空 offset 窗口没有原始消息，但完成窗口仍推进了游标。
+        assert!(search_batch_made_progress(0, 1));
     }
 
     // ---------- payload 截断 ----------

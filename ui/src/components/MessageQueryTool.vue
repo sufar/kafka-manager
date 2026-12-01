@@ -50,7 +50,7 @@
           <!-- 搜索输入框 -->
           <input v-model="searchKeyword" type="text" class="input input-ghost input-sm flex-1 h-full min-h-0 rounded-l-none border-none focus:outline-none px-2" :placeholder="t.messages.searchPlaceholder" @keyup.enter="queryMessages" />
         </div>
-        <button v-if="searchKeyword" class="absolute right-2 top-1/2 -translate-y-1/2 text-base-content/40 hover:text-base-content" @click="searchKeyword = ''; queryMessages()">
+        <button v-if="searchKeyword" class="absolute right-2 top-1/2 -translate-y-1/2 text-base-content/40 hover:text-base-content" :title="t.messages.closeSearch" @click="closeSearch">
           <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-4 h-4">
             <path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" />
           </svg>
@@ -154,9 +154,22 @@
         <span v-else-if="searchSession?.stopReason === 'timeout'" class="text-warning">
           {{ t.messages.searchTimeoutPaused }}
         </span>
+        <span v-else-if="searchSession?.scanPaused" class="text-warning">
+          {{ t.messages.searchNoProgressPaused }}
+        </span>
         <span v-else-if="searchSession?.complete" class="text-success">
           {{ t.messages.searchRangeComplete }}
         </span>
+        <button
+          class="btn btn-ghost btn-xs btn-circle ml-auto flex-shrink-0"
+          :title="t.messages.closeSearch"
+          :aria-label="t.messages.closeSearch"
+          @click="closeSearch"
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-3.5 h-3.5">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" />
+          </svg>
+        </button>
       </div>
 
       <template v-if="searchSession">
@@ -640,6 +653,7 @@ interface SearchSession {
   complete: boolean;
   hasMore: boolean;
   stopReason: MessageSearchStopReason | null;
+  scanPaused: boolean;
   retentionTruncated: boolean;
   resultBudget: number;
   remainingResults: number;
@@ -1194,6 +1208,7 @@ async function startNewSearch(scanAll: boolean) {
     complete: false,
     hasMore: true,
     stopReason: null,
+    scanPaused: false,
     retentionTruncated: false,
     resultBudget,
     remainingResults: resultBudget,
@@ -1417,6 +1432,7 @@ async function executeSearch(session: SearchSession, scanAll: boolean) {
   const runId = ++searchRunId;
   const runStartedAt = performance.now();
   autoContinue = scanAll;
+  session.scanPaused = false;
   loading.value = true;
   error.value = '';
   isAborted = false;
@@ -1432,6 +1448,7 @@ async function executeSearch(session: SearchSession, scanAll: boolean) {
       }
       const summary = await runSearchBatch(session, runStartedAt);
       if (!summary || runId !== searchRunId || isAborted) break;
+      session.scanPaused = false;
       if (!autoContinue) break;
       if (summary.complete || !summary.has_more) {
         autoContinue = false;
@@ -1441,11 +1458,10 @@ async function executeSearch(session: SearchSession, scanAll: boolean) {
         autoContinue = false;
         break;
       }
-      // metadata/offset 解析可能耗尽时间预算。没有取得任何进展时暂停，
-      // 避免全量任务不断创建新批次并永久空转。
-      if (summary.stop_reason === 'time_budget' && summary.scanned_messages === 0) {
-        session.stopReason = 'timeout';
-        error.value = t.value.messages.searchNoProgressPaused;
+      // 仅在游标确实没有推进时暂停。compact/空窗口可能 scanned_messages=0，
+      // 但后端完成窗口同样属于有效进展；已有结果不代表后续每批都必须命中。
+      if (summary.stop_reason === 'time_budget' && !summary.made_progress) {
+        session.scanPaused = true;
         autoContinue = false;
         break;
       }
@@ -1521,6 +1537,18 @@ function validateQueryTimeFilters(): boolean {
     }
   }
   return true;
+}
+
+async function closeSearch() {
+  // 输入框 X 和面板右侧关闭按钮共用同一路径；即使关键词已被剪切，
+  // 仍能停止自动续扫、销毁搜索会话并恢复普通消息浏览。
+  if (loading.value) {
+    stopQuery();
+  }
+  searchKeyword.value = '';
+  resetSearchSession();
+  error.value = '';
+  await queryMessages();
 }
 
 async function queryMessages() {

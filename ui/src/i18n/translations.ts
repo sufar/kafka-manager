@@ -302,6 +302,7 @@ export interface Translation {
     searchRangeComplete: string;
     searchConditionsChanged: string;
     searchNoProgressPaused: string;
+    closeSearch: string;
   };
   consumerGroups: {
     title: string;
@@ -1093,7 +1094,8 @@ export const translations: Record<Language, Translation> = {
       searchTimeoutPaused: '搜索超时并已暂停，已完成的批次和游标已保留。',
       searchRangeComplete: '所选范围已全部扫描',
       searchConditionsChanged: '搜索条件已修改；请重新查询，或点击全量扫描按新条件开始。',
-      searchNoProgressPaused: '本批扫描未取得进展，已暂停自动搜索。请检查集群连接或稍后重试。',
+      searchNoProgressPaused: '本批等待消息超过时间预算，已暂停自动搜索；已找到的结果和扫描进度已保留，可点击继续搜索。',
+      closeSearch: '关闭搜索',
     },
     consumerGroups: {
       title: '消费者组',
@@ -1883,7 +1885,8 @@ export const translations: Record<Language, Translation> = {
       searchTimeoutPaused: 'Search timed out and paused. Completed batches and the cursor were preserved.',
       searchRangeComplete: 'Selected range fully scanned',
       searchConditionsChanged: 'Search conditions changed. Run a new query, or start a full scan with the new conditions.',
-      searchNoProgressPaused: 'This batch made no progress. Automatic search paused; check the cluster connection or try again later.',
+      searchNoProgressPaused: 'This batch exceeded its time budget while waiting for messages. Automatic search paused; found results and scan progress were preserved. Continue to resume.',
+      closeSearch: 'Close search',
     },
     consumerGroups: {
       title: 'Consumer Groups',

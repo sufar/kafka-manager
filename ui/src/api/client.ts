@@ -50,6 +50,8 @@ export interface MessageSearchCompletion extends MessageSearchProgress {
   complete: boolean;
   has_more: boolean;
   next_cursor?: unknown;
+  /** 是否消费了消息或完成了 offset 窗口；空窗口推进也算有进展。 */
+  made_progress: boolean;
   stop_reason: MessageSearchStopReason;
   retention_truncated: boolean;
 }
