@@ -48,9 +48,9 @@
             <option value="value">{{ t.messages.searchInValue }}</option>
           </select>
           <!-- 搜索输入框 -->
-          <input v-model="searchKeyword" type="text" class="input input-ghost input-sm flex-1 h-full min-h-0 rounded-l-none border-none focus:outline-none px-2" :placeholder="t.messages.searchPlaceholder" @keyup.enter="queryMessages" />
+          <input v-model="searchKeyword" type="text" class="input input-ghost input-sm flex-1 h-full min-h-0 rounded-l-none border-none focus:outline-none px-2" :placeholder="t.messages.searchPlaceholder" />
         </div>
-        <button v-if="searchKeyword" class="absolute right-2 top-1/2 -translate-y-1/2 text-base-content/40 hover:text-base-content" :title="t.messages.closeSearch" @click="closeSearch">
+        <button v-if="searchKeyword" class="absolute right-2 top-1/2 -translate-y-1/2 text-base-content/40 hover:text-base-content" :title="t.messages.clear" @click="searchKeyword = ''">
           <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-4 h-4">
             <path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" />
           </svg>
@@ -120,116 +120,6 @@
         </svg>
         {{ t.messages.clear }}
       </button>
-    </div>
-
-    <!-- 关键词搜索：明确的续扫、全范围扫描入口及跨批次进度 -->
-    <div v-if="searchKeyword.trim() || searchSession" class="px-3 py-1.5 border-b border-base-300 bg-base-100 text-xs space-y-1">
-      <div class="flex flex-wrap items-center gap-1.5">
-        <button
-          v-if="searchSession?.hasMore"
-          class="btn btn-outline btn-xs"
-          :disabled="!canContinueSearch"
-          @click="continueSearchManually"
-        >
-          {{ continueSearchLabel }}
-        </button>
-        <button
-          class="btn btn-primary btn-outline btn-xs"
-          :disabled="!canScanAll"
-          @click="scanAllMessages"
-        >
-          {{ fullScanUsesTimeRange ? t.messages.scanSelectedRange : t.messages.scanAllRetained }}
-        </button>
-        <button
-          class="btn btn-ghost btn-xs"
-          :disabled="loading || !canQuery || !searchKeyword.trim()"
-          :title="t.messages.timeRangeFilter"
-          @click="showTimeFilters = true"
-        >
-          {{ t.messages.searchByTimeRange }}
-        </button>
-        <span v-if="searchSession?.stopReason === 'result_limit'" class="text-warning">
-          {{ t.messages.searchResultLimitReached }}
-        </span>
-        <span v-else-if="searchSession?.stopReason === 'timeout'" class="text-warning">
-          {{ t.messages.searchTimeoutPaused }}
-        </span>
-        <span v-else-if="loading && searchSession?.idleBatches" class="text-info">
-          {{ t.messages.searchWaitingForMessages }}
-        </span>
-        <span v-else-if="searchSession?.complete" class="text-success">
-          {{ t.messages.searchRangeComplete }}
-        </span>
-        <button
-          class="btn btn-ghost btn-xs btn-circle ml-auto flex-shrink-0"
-          :title="t.messages.closeSearch"
-          :aria-label="t.messages.closeSearch"
-          @click="closeSearch"
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-3.5 h-3.5">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" />
-          </svg>
-        </button>
-      </div>
-
-      <template v-if="searchSession">
-        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-base-content/70">
-          <span>{{ t.messages.searchFound }} <strong class="text-success">{{ searchStats.found.toLocaleString() }}</strong></span>
-          <span>{{ t.messages.searchScanned }} <strong>{{ searchStats.scannedMessages.toLocaleString() }}</strong></span>
-          <span>{{ t.messages.searchScannedBytes }} <strong>{{ formatScannedBytes(searchStats.scannedBytes) }}</strong></span>
-          <span>{{ t.messages.searchPartitionsCompleted }} <strong>{{ searchStats.partitionsCompleted }}/{{ searchStats.partitionsTotal }}</strong></span>
-          <span v-if="loading && searchScanTarget > 0" class="text-info">
-            {{ t.messages.searchBatchProgress }} {{ currentSearchProgress.scanned_messages.toLocaleString() }}/{{ searchScanTarget.toLocaleString() }}
-          </span>
-        </div>
-        <div v-if="loading && searchScanTarget > 0" class="w-full bg-base-300 rounded-full h-1 overflow-hidden">
-          <div class="bg-info h-full rounded-full transition-all duration-200" :style="{ width: searchBatchPercent + '%' }"></div>
-        </div>
-        <div v-if="!searchSessionMatchesInputs" class="text-warning">
-          {{ t.messages.searchConditionsChanged }}
-        </div>
-        <div v-if="!searchSession.complete" class="text-warning/90">
-          {{ t.messages.searchPartialHint }}
-        </div>
-        <div v-if="searchSession.retentionTruncated" class="text-warning">
-          {{ t.messages.searchRetentionTruncated }}
-        </div>
-      </template>
-    </div>
-
-    <!-- 普通浏览：首屏后自动逐页加载；每页独立超时，可停止并从当前游标重试。 -->
-    <div v-if="browseSession && !searchKeyword.trim()" class="px-3 py-1.5 border-b border-base-300 bg-base-100 text-xs space-y-1">
-      <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <strong>{{ browsePageLabel }}</strong>
-        <span :class="browseSession.status === 'failed' ? 'text-warning' : browseSession.status === 'complete' ? 'text-success' : 'text-info'">
-          {{ browseStatusText }}
-        </span>
-        <span v-if="loading">
-          {{ t.messages.browsePageProgress }}
-          <strong>{{ browsePageReceived.toLocaleString() }}</strong>
-          <template v-if="streamingProgress.total > 0"> / {{ streamingProgress.total.toLocaleString() }}</template>
-        </span>
-        <span>
-          {{ t.messages.browseLoaded }} <strong class="text-success">{{ messages.length.toLocaleString() }}</strong>
-        </span>
-        <span v-if="loading && browseWaitingPartitions.length > 0" class="text-warning">
-          {{ t.messages.browseWaitingPartitions }}: {{ browseWaitingPartitions.join(', ') }}
-        </span>
-        <button
-          v-if="!loading && browseSession.hasMore"
-          class="btn btn-outline btn-xs"
-          :disabled="!canResumeBrowse"
-          @click="resumeBrowse"
-        >
-          {{ browseSession.status === 'failed' ? t.messages.retryCurrentPage : t.messages.resumeBrowse }}
-        </button>
-      </div>
-      <div v-if="!browseSessionMatchesInputs" class="text-warning">
-        {{ t.messages.browseConditionsChanged }}
-      </div>
-      <div v-if="browseSession.retentionTruncated" class="text-warning">
-        {{ t.messages.browseRetentionTruncated }}
-      </div>
     </div>
 
     <!-- 状态栏 -->
@@ -443,7 +333,7 @@
           <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-8 h-8 opacity-50 mb-2">
             <path stroke-linecap="round" stroke-linejoin="round" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 0v3.75m-16.5-3.75v3.75m16.5 0v3.75C20.25 16.153 16.556 18 12 18s-8.25-1.847-8.25-4.125v-3.75m16.5 0c0 2.278-3.694-4.125-8.25-4.125s-8.25-1.847-8.25-4.125" />
           </svg>
-          <span>{{ emptyMessagesText }}</span>
+          <span>{{ t.messages.noMessages }}</span>
         </div>
       </div>
 
@@ -485,7 +375,7 @@
           <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-8 h-8 opacity-50 mb-2">
             <path stroke-linecap="round" stroke-linejoin="round" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 0v3.75m-16.5-3.75v3.75m16.5 0v3.75C20.25 16.153 16.556 18 12 18s-8.25-1.847-8.25-4.125v-3.75m16.5 0c0 2.278-3.694-4.125-8.25-4.125s-8.25-1.847-8.25-4.125" />
           </svg>
-          <span>{{ emptyMessagesText }}</span>
+          <span>{{ t.messages.noMessages }}</span>
         </div>
       </div>
     </div>
@@ -643,8 +533,6 @@ import { apiClient } from '@/api/client';
 import type {
   StreamHandle,
   MessageSearchProgress,
-  MessageSearchCompletion,
-  MessageSearchStopReason,
   MessageBrowseCompletion,
 } from '@/api/client';
 import { useToast } from '@/composables/useToast';
@@ -652,6 +540,7 @@ import { useLanguageStore } from '@/stores/language';
 import { useCanGoBack } from '@/composables/useCanGoBack';
 import { highlightJsonWithTemplate, clearTemplateCache } from '@/utils/json-highlight';
 import { formatJson } from '@/utils/json';
+import { filterMessagesByKeyword } from '@/utils/message-filter';
 import FavoriteButton from '@/components/FavoriteButton.vue';
 import SendMessageModal from '@/components/SendMessageModal.vue';
 import SentMessageHistory from '@/components/SentMessageHistory.vue';
@@ -696,27 +585,6 @@ interface BrowseSession {
   status: 'running' | 'stopped' | 'failed' | 'complete';
   completedPages: number;
   retentionTruncated: boolean;
-}
-
-/// 一个关键词搜索会话跨多个流式请求存活，游标和统计只在完整批次结束后推进。
-interface SearchSession {
-  signature: string;
-  fetchMode: 'newest' | 'oldest';
-  hasTimeFilter: boolean;
-  nextCursor?: unknown;
-  complete: boolean;
-  hasMore: boolean;
-  stopReason: MessageSearchStopReason | null;
-  idleBatches: number;
-  retentionTruncated: boolean;
-  resultBudget: number;
-  remainingResults: number;
-  scannedMessages: number;
-  scannedBytes: number;
-  matchedMessages: number;
-  partitionsCompleted: number;
-  partitionsTotal: number;
-  elapsedMs: number;
 }
 
 const EMPTY_SEARCH_PROGRESS = (): MessageSearchProgress => ({
@@ -790,12 +658,16 @@ const offsetSort = ref<'asc' | 'desc' | null>(null);
 // 按分区排序状态：'asc' | 'desc' | null（null 表示不按分区排序）
 const partitionSort = ref<'asc' | 'desc' | null>(null);
 
+// 仅在浏览器中过滤已加载消息，不参与 Kafka 查询参数。
+const searchKeyword = ref('');
+const searchIn = ref<'all' | 'key' | 'value'>('all');
+
 // 排序后的消息数组 - 维护单一引用避免重复创建副本
 const sortedMessages = shallowRef<Message[]>([]);
 
-// 重新计算排序结果
+// 重新计算关键词过滤和排序结果
 function recomputeSortedMessages() {
-  const src = messages.value;
+  const src = filterMessagesByKeyword(messages.value, searchKeyword.value, searchIn.value);
   // 如果没有任何排序，直接返回原始数据
   if (!timestampSort.value && !keySort.value && !offsetSort.value && !partitionSort.value) {
     sortedMessages.value = src;
@@ -845,8 +717,8 @@ function recomputeSortedMessages() {
   sortedMessages.value = result;
 }
 
-// 监听 messages 和排序状态变化，按需重算
-watch([messages, timestampSort, keySort, offsetSort, partitionSort], recomputeSortedMessages);
+// 监听消息、过滤关键词和排序状态变化，按需重算
+watch([messages, searchKeyword, searchIn, timestampSort, keySort, offsetSort, partitionSort], recomputeSortedMessages);
 
 // 切换时间戳排序
 function toggleTimestampSort() {
@@ -912,8 +784,6 @@ const selectedTopic = ref('');
 const selectedPartition = ref<string | number>('all');
 const fetchMode = ref<'newest' | 'oldest'>('newest');
 const maxMessages = ref(100);
-const searchKeyword = ref('');
-const searchIn = ref<'all' | 'key' | 'value'>('all');
 
 // 时间范围筛选
 const showTimeFilters = ref(false);
@@ -927,7 +797,7 @@ const loading = ref(false);
 const error = ref('');
 const lastQueryTime = ref(0);
 
-// SSE 流式状态（filtered=true 表示带搜索/时间过滤，总数无法预估，进度按不确定模式展示）
+// SSE 流式状态（filtered=true 表示总数无法预估，进度按不确定模式展示）
 const streamingProgress = ref<{ received: number; total: number; isStreaming: boolean; filtered?: boolean }>({ received: 0, total: 0, isStreaming: false });
 let currentAbortController: StreamHandle | null = null;
 let currentRequestId = 0;
@@ -972,142 +842,6 @@ function resetBrowseSession() {
 const browseSessionMatchesInputs = computed(() => {
   return !!browseSession.value && browseSession.value.signature === currentBrowseSignature();
 });
-
-const canResumeBrowse = computed(() => {
-  return !loading.value
-    && !!browseSession.value?.hasMore
-    && browseSessionMatchesInputs.value
-    && !searchKeyword.value.trim();
-});
-
-const browseWaitingPartitions = computed(() => {
-  return currentBrowseProgress.value.waiting_partitions || [];
-});
-
-const browsePageLabel = computed(() => {
-  const session = browseSession.value;
-  if (!session) return '';
-  const page = session.complete
-    ? Math.max(1, session.completedPages)
-    : session.completedPages + 1;
-  return (t.value.messages.browsePage || 'Page {page}').replace('{page}', String(page));
-});
-
-const browseStatusText = computed(() => {
-  switch (browseSession.value?.status) {
-    case 'running': return t.value.messages.browseAutoLoading;
-    case 'failed': return t.value.messages.browseFailed;
-    case 'complete': return t.value.messages.browseComplete;
-    default: return t.value.messages.browseStopped;
-  }
-});
-
-// 关键词搜索会话。普通浏览不会创建该会话，因此搜索游标与浏览游标互不影响。
-const searchSession = ref<SearchSession | null>(null);
-const currentSearchProgress = ref<MessageSearchProgress>(EMPTY_SEARCH_PROGRESS());
-const searchScanTarget = ref(0);
-let autoContinue = false;
-let searchRunId = 0;
-let cancelActiveSearchBatch: (() => void) | null = null;
-let searchMessageIds = new Set<string>();
-
-function currentSearchSignature(): string {
-  return JSON.stringify({
-    cluster: selectedCluster.value,
-    topic: selectedTopic.value,
-    partition: selectedPartition.value,
-    fetchMode: fetchMode.value,
-    maxMessages: maxMessages.value,
-    keyword: searchKeyword.value.trim(),
-    searchIn: searchIn.value,
-    startTime: filters.startTime,
-    endTime: filters.endTime,
-  });
-}
-
-function resetSearchSession() {
-  autoContinue = false;
-  searchSession.value = null;
-  currentSearchProgress.value = EMPTY_SEARCH_PROGRESS();
-  searchScanTarget.value = 0;
-  searchMessageIds = new Set<string>();
-}
-
-const searchSessionMatchesInputs = computed(() => {
-  return !!searchSession.value && searchSession.value.signature === currentSearchSignature();
-});
-
-const hasInputTimeFilter = computed(() => !!filters.startTime || !!filters.endTime);
-const fullScanUsesTimeRange = computed(() => {
-  if (searchSessionMatchesInputs.value && searchSession.value) {
-    return searchSession.value.hasTimeFilter;
-  }
-  return hasInputTimeFilter.value;
-});
-
-const continueSearchLabel = computed(() => {
-  return searchSession.value?.fetchMode === 'oldest'
-    ? t.value.messages.continueSearchNewer
-    : t.value.messages.continueSearchOlder;
-});
-
-const canContinueSearch = computed(() => {
-  return !loading.value
-    && !!selectedCluster.value
-    && !!selectedTopic.value
-    && !!searchKeyword.value.trim()
-    && searchSessionMatchesInputs.value
-    && !!searchSession.value?.hasMore;
-});
-
-const canScanAll = computed(() => {
-  if (loading.value || !selectedCluster.value || !selectedTopic.value || !searchKeyword.value.trim()) {
-    return false;
-  }
-  return !searchSessionMatchesInputs.value || !!searchSession.value?.hasMore;
-});
-
-const searchStats = computed(() => {
-  const session = searchSession.value;
-  if (!session) {
-    return { found: 0, scannedMessages: 0, scannedBytes: 0, partitionsCompleted: 0, partitionsTotal: 0 };
-  }
-  const progress = loading.value ? currentSearchProgress.value : EMPTY_SEARCH_PROGRESS();
-  return {
-    found: loading.value
-      ? session.matchedMessages + progress.matched_messages
-      : messages.value.length,
-    scannedMessages: session.scannedMessages + progress.scanned_messages,
-    scannedBytes: session.scannedBytes + progress.scanned_bytes,
-    partitionsCompleted: loading.value
-      ? Math.max(session.partitionsCompleted, progress.partitions_completed)
-      : session.partitionsCompleted,
-    partitionsTotal: loading.value
-      ? (progress.partitions_total || session.partitionsTotal)
-      : session.partitionsTotal,
-  };
-});
-
-const searchBatchPercent = computed(() => {
-  if (!searchScanTarget.value) return 0;
-  return Math.min(100, (currentSearchProgress.value.scanned_messages / searchScanTarget.value) * 100);
-});
-
-const emptyMessagesText = computed(() => {
-  const session = searchSession.value;
-  if (!session) return t.value.messages.noMessages;
-  return session.complete
-    ? t.value.messages.searchNoMatchesComplete
-    : t.value.messages.searchNoMatchesPartial;
-});
-
-function formatScannedBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  const unitIndex = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const value = bytes / Math.pow(1024, unitIndex);
-  return `${value.toFixed(unitIndex === 0 ? 0 : value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${units[unitIndex]}`;
-}
 
 // 重置状态
 function resetMessageState() {
@@ -1259,7 +993,6 @@ function handleTopicDeleted(cluster: string, topic: string) {
   // 如果删除的是当前正在查看的 topic，清空右侧界面
   if (cluster === selectedCluster.value && topic === selectedTopic.value) {
     stopQuery();
-    resetSearchSession();
     resetBrowseSession();
     selectedTopic.value = '';
     messages.value = [];
@@ -1310,347 +1043,6 @@ async function recordHistory() {
   }
 }
 
-async function startNewSearch(scanAll: boolean) {
-  if (loading.value || !selectedCluster.value || !selectedTopic.value || !searchKeyword.value.trim()) return;
-  if (!validateQueryTimeFilters()) return;
-
-  stopQuery();
-  resetSearchSession();
-  resetBrowseSession();
-  resetMessageState();
-  messages.value = [];
-  selectedMessage.value = null;
-  error.value = '';
-  isAborted = false;
-
-  const partitionCount = selectedPartition.value === 'all'
-    ? Math.max(1, partitions.value.length)
-    : 1;
-  const batchSize = Math.max(1, Number(maxMessages.value) || 100);
-  const resultBudget = Math.min(5000, batchSize * partitionCount);
-  const session: SearchSession = {
-    signature: currentSearchSignature(),
-    fetchMode: fetchMode.value,
-    hasTimeFilter: hasInputTimeFilter.value,
-    complete: false,
-    hasMore: true,
-    stopReason: null,
-    idleBatches: 0,
-    retentionTruncated: false,
-    resultBudget,
-    remainingResults: resultBudget,
-    scannedMessages: 0,
-    scannedBytes: 0,
-    matchedMessages: 0,
-    partitionsCompleted: 0,
-    partitionsTotal: partitionCount,
-    elapsedMs: 0,
-  };
-  searchSession.value = session;
-  await executeSearch(searchSession.value!, scanAll);
-}
-
-function buildSearchParams(session: SearchSession): any {
-  const params: Record<string, unknown> = {
-    max_messages: Math.max(1, Number(maxMessages.value) || 100),
-    fetchMode: session.fetchMode,
-    sort: session.fetchMode === 'newest' ? 'desc' : 'asc',
-    search: searchKeyword.value.trim(),
-    search_in: searchIn.value,
-    // 首批严格保持“每分区最新 N 条”的快速搜索；续扫扩大窗口以减少请求数。
-    scan_batch_size: session.nextCursor === undefined
-      ? Math.max(1, Number(maxMessages.value) || 100)
-      : Math.max(1000, Number(maxMessages.value) || 100),
-    max_scan_bytes: 64 * 1024 * 1024,
-    // 连续空批次通常意味着 Broker 响应较慢；逐步延长本批时间，避免反复重建 consumer。
-    max_scan_duration_ms: session.idleBatches >= 2 ? 30000 : 10000,
-    // max_results 是整个会话的剩余预算，而不是每批重新发放的额度。
-    max_results: session.remainingResults,
-  };
-  if (session.nextCursor !== undefined) {
-    params.search_cursor = session.nextCursor;
-  }
-  if (selectedPartition.value !== 'all') {
-    params.partition = selectedPartition.value;
-  } else if (partitions.value.length > 0) {
-    params.partitions = partitions.value;
-  }
-  if (filters.startTime) {
-    const startDate = parseDateTime(filters.startTime);
-    if (startDate) params.start_time = startDate.getTime();
-  }
-  if (filters.endTime) {
-    const endDate = parseDateTime(filters.endTime);
-    if (endDate) params.end_time = endDate.getTime();
-  }
-  return params;
-}
-
-function runSearchBatch(
-  session: SearchSession,
-  runStartedAt: number,
-): Promise<MessageSearchCompletion | null> {
-  return new Promise((resolve) => {
-    currentRequestId++;
-    const requestId = currentRequestId;
-    let settled = false;
-    // 游标只在上批 complete 后推进，因此取消/失败时必须回滚本批已展示结果，
-    // 否则续扫重试会造成统计和结果预算重复扣减（界面去重并不能修正预算）。
-    const batchInitialMessageCount = messages.value.length;
-    const batchInitialMessageIds = new Set(searchMessageIds);
-
-    const clearBatchTimeout = () => {
-      if (loadingTimeoutId) {
-        clearTimeout(loadingTimeoutId);
-        loadingTimeoutId = null;
-      }
-    };
-    const finish = (result: MessageSearchCompletion | null) => {
-      if (settled) return;
-      settled = true;
-      clearBatchTimeout();
-      if (result === null) {
-        pendingMessages = [];
-        messages.value = messages.value.slice(0, batchInitialMessageCount);
-        searchMessageIds = batchInitialMessageIds;
-        if (selectedMessage.value && !searchMessageIds.has(selectedMessage.value.uid)) {
-          selectedMessage.value = null;
-        }
-      }
-      if (cancelActiveSearchBatch === cancel) {
-        cancelActiveSearchBatch = null;
-      }
-      resolve(result);
-    };
-    const cancel = () => finish(null);
-    cancelActiveSearchBatch = cancel;
-
-    // 搜索总是追加；新搜索已在 startNewSearch 中明确清空旧结果。
-    pendingMessages = [];
-    hasNewData = true;
-    currentSearchProgress.value = EMPTY_SEARCH_PROGRESS();
-    searchScanTarget.value = 0;
-    streamingProgress.value = { received: 0, total: 0, isStreaming: false, filtered: true };
-
-    // 每个批次独立设置保护超时；自动全量扫描没有整个会话的 90 秒上限。
-    loadingTimeoutId = setTimeout(() => {
-      if (requestId !== currentRequestId || settled) return;
-      if (searchSession.value === session) {
-        session.stopReason = 'timeout';
-        error.value = t.value.messages.queryTimeout;
-      }
-      stopQuery();
-      finish(null);
-    }, 90000);
-
-    try {
-      currentAbortController = apiClient.getMessagesStream(
-        selectedCluster.value,
-        selectedTopic.value,
-        buildSearchParams(session),
-        {
-          onStart: (data) => {
-            if (requestId !== currentRequestId || isAborted || settled) return;
-            searchScanTarget.value = data.scan_target || 0;
-            streamingProgress.value = {
-              received: 0,
-              total: data.total_target,
-              isStreaming: true,
-              filtered: true,
-            };
-            if (data.partitions > 0) {
-              currentSearchProgress.value.partitions_total = data.partitions;
-            }
-          },
-          onBatch: (newMessages, progress, total) => {
-            if (requestId !== currentRequestId || isAborted || settled) return;
-            streamingProgress.value.received = progress;
-            streamingProgress.value.total = total;
-            lastQueryTime.value = Math.round(performance.now() - runStartedAt);
-            for (const msg of newMessages) {
-              const uid = `${msg.partition}-${msg.offset}`;
-              // 游标续扫或取消重试可能重叠，按 partition-offset 全局去重。
-              if (searchMessageIds.has(uid)) continue;
-              searchMessageIds.add(uid);
-              pendingMessages.push({
-                p: msg.partition,
-                o: msg.offset,
-                k: msg.key || '',
-                v: msg.value || '',
-                ts: msg.timestamp || null,
-                uid,
-                vt: msg.value_truncated || undefined,
-              });
-            }
-            scheduleUpdate();
-          },
-          onProgress: (progress) => {
-            if (requestId !== currentRequestId || isAborted || settled) return;
-            // 仅更新当前批；展示时再加上已完成批次的累计值。
-            currentSearchProgress.value = { ...progress };
-            lastQueryTime.value = Math.round(performance.now() - runStartedAt);
-          },
-          onComplete: (data) => {
-            if (requestId !== currentRequestId || isAborted || settled) {
-              finish(null);
-              return;
-            }
-            if (updateTimer) {
-              clearTimeout(updateTimer);
-              updateTimer = null;
-            }
-            mergePendingMessages(true);
-            streamingProgress.value.isStreaming = false;
-            currentAbortController = null;
-            lastQueryTime.value = Math.round(performance.now() - runStartedAt);
-
-            const summary = data.search;
-            if (!summary || searchSession.value !== session) {
-              finish(null);
-              return;
-            }
-
-            // complete 中的扫描值也是本批次值，只在这里结算一次。
-            session.scannedMessages += summary.scanned_messages;
-            session.scannedBytes += summary.scanned_bytes;
-            session.matchedMessages += summary.matched_messages;
-            session.partitionsCompleted = summary.partitions_completed;
-            session.partitionsTotal = summary.partitions_total;
-            session.elapsedMs += summary.elapsed_ms;
-            session.remainingResults = Math.max(0, session.remainingResults - summary.matched_messages);
-            session.nextCursor = summary.next_cursor;
-            session.complete = summary.complete;
-            session.hasMore = summary.has_more;
-            session.stopReason = summary.stop_reason;
-            session.retentionTruncated ||= summary.retention_truncated;
-            currentSearchProgress.value = EMPTY_SEARCH_PROGRESS();
-            searchScanTarget.value = 0;
-            finish(summary);
-          },
-          onError: (err) => {
-            if (requestId !== currentRequestId || isAborted || settled) {
-              finish(null);
-              return;
-            }
-            error.value = err;
-            if (updateTimer) {
-              clearTimeout(updateTimer);
-              updateTimer = null;
-            }
-            mergePendingMessages(true);
-            streamingProgress.value.isStreaming = false;
-            currentAbortController = null;
-            currentSearchProgress.value = EMPTY_SEARCH_PROGRESS();
-            searchScanTarget.value = 0;
-            finish(null);
-          },
-        },
-      );
-    } catch (e: any) {
-      if (!isAborted) {
-        error.value = e?.message || t.value.messages.queryFailed;
-        streamingProgress.value.isStreaming = false;
-      }
-      finish(null);
-    }
-  });
-}
-
-async function executeSearch(session: SearchSession, scanAll: boolean) {
-  const runId = ++searchRunId;
-  const runStartedAt = performance.now();
-  autoContinue = scanAll;
-  loading.value = true;
-  error.value = '';
-  isAborted = false;
-
-  try {
-    // 手动模式至少推进一个有效批次；全量模式跨越所有普通扫描预算。
-    while (searchSession.value === session && session.hasMore && runId === searchRunId
-      && searchSessionMatchesInputs.value) {
-      if (session.remainingResults <= 0) {
-        session.stopReason = 'result_limit';
-        autoContinue = false;
-        break;
-      }
-      const summary = await runSearchBatch(session, runStartedAt);
-      if (!summary || runId !== searchRunId || isAborted) break;
-      if (summary.complete || !summary.has_more) {
-        autoContinue = false;
-        break;
-      }
-      if (summary.stop_reason === 'result_limit' || summary.stop_reason === 'timeout') {
-        autoContinue = false;
-        break;
-      }
-      // time_budget 只是批次边界，不是错误。手动继续也必须跳过连续空批次，
-      // 否则每次点击都重新使用 10s 预算并停在同一窗口，累计扫描数永远不增长。
-      const idleBatch = !summary.made_progress
-        && (summary.stop_reason === 'time_budget' || summary.stop_reason === 'batch_complete');
-      if (idleBatch) {
-        session.idleBatches += 1;
-        const backoffMs = Math.min(3000, session.idleBatches * 500);
-        await new Promise<void>((resolve) => setTimeout(resolve, backoffMs));
-        if (runId !== searchRunId || isAborted) break;
-      } else {
-        session.idleBatches = 0;
-      }
-      // 手动模式在得到有效推进后结束；空批次与全量模式一样自动退避续扫。
-      if (!autoContinue && !idleBatch) break;
-      if (!['batch_complete', 'message_budget', 'byte_budget', 'time_budget'].includes(summary.stop_reason)) {
-        autoContinue = false;
-        break;
-      }
-    }
-  } finally {
-    if (runId === searchRunId) {
-      autoContinue = false;
-      loading.value = false;
-      streamingProgress.value.isStreaming = false;
-      currentAbortController = null;
-      currentSearchProgress.value = EMPTY_SEARCH_PROGRESS();
-      searchScanTarget.value = 0;
-      if (loadingTimeoutId) {
-        clearTimeout(loadingTimeoutId);
-        loadingTimeoutId = null;
-      }
-    }
-  }
-}
-
-async function continueSearchManually() {
-  if (loading.value || !searchSession.value) return;
-  if (!searchSessionMatchesInputs.value) {
-    await startNewSearch(false);
-    return;
-  }
-  const session = searchSession.value;
-  if (!session.hasMore) return;
-  if (session.stopReason === 'result_limit' || session.remainingResults <= 0) {
-    session.remainingResults += session.resultBudget;
-  }
-  await executeSearch(session, false);
-}
-
-async function scanAllMessages() {
-  if (!canScanAll.value) return;
-  const confirmation = fullScanUsesTimeRange.value
-    ? t.value.messages.scanSelectedRangeConfirm
-    : t.value.messages.scanAllConfirm;
-  if (!window.confirm(confirmation)) return;
-
-  if (searchSessionMatchesInputs.value && searchSession.value?.hasMore) {
-    const session = searchSession.value;
-    // 点击全量扫描本身是一次手动补充预算；后续再次触及上限仍必须暂停。
-    if (session.stopReason === 'result_limit' || session.remainingResults <= 0) {
-      session.remainingResults += session.resultBudget;
-    }
-    await executeSearch(session, true);
-  } else {
-    await startNewSearch(true);
-  }
-}
-
 function validateQueryTimeFilters(): boolean {
   if (filters.startTime && !parseDateTime(filters.startTime)) {
     showError(`${t.value.messages.startTime} ${t.value.toast.invalidFormat}`);
@@ -1671,24 +1063,11 @@ function validateQueryTimeFilters(): boolean {
   return true;
 }
 
-async function closeSearch() {
-  // 输入框 X 和面板右侧关闭按钮共用同一路径；即使关键词已被剪切，
-  // 仍能停止自动续扫、销毁搜索会话并恢复普通消息浏览。
-  if (loading.value) {
-    stopQuery();
-  }
-  searchKeyword.value = '';
-  resetSearchSession();
-  error.value = '';
-  await queryMessages();
-}
-
 async function startNewBrowse() {
   if (loading.value || !selectedCluster.value || !selectedTopic.value) return;
   if (!validateQueryTimeFilters()) return;
 
   stopQuery();
-  resetSearchSession();
   resetBrowseSession();
   resetMessageState();
   messages.value = [];
@@ -1941,7 +1320,7 @@ async function executeBrowse(session: BrowseSession) {
         session.status = 'complete';
         break;
       }
-      // 首屏先完成一次 Vue 渲染，再启动 500 条/分区的后台页。
+      // 首屏先完成一次 Vue 渲染，再启动 100 条/分区的后台页。
       await nextTick();
     }
     if (runId === browseRunId && session.status === 'running' && browseSession.value === session) {
@@ -1961,29 +1340,16 @@ async function executeBrowse(session: BrowseSession) {
   }
 }
 
-async function resumeBrowse() {
-  if (!canResumeBrowse.value || !browseSession.value) return;
-  error.value = '';
-  await executeBrowse(browseSession.value);
-}
-
 async function queryMessages() {
   console.log('[MessageQueryTool] queryMessages called, canQuery:', canQuery.value, 'isAborted:', isAborted);
   if (!canQuery.value) return;
-  if (searchKeyword.value.trim()) {
-    await startNewSearch(false);
-  } else {
-    await startNewBrowse();
-  }
+  await startNewBrowse();
 }
 
 function stopQuery() {
   console.log('[MessageQueryTool] stopQuery called, isAborted:', isAborted, 'currentAbortController:', currentAbortController);
-  // 停止必须同时中断自动续扫/分页，但保留会话、最后完成游标和已经展示的结果。
-  autoContinue = false;
-  searchRunId++;
+  // 停止必须中断自动分页，但保留最后完成页游标和已经展示的结果。
   browseRunId++;
-  const preserveSearchResults = !!searchSession.value;
   const preserveBrowseResults = !!browseSession.value;
   if (browseSession.value?.status === 'running') {
     browseSession.value.status = 'stopped';
@@ -2008,18 +1374,14 @@ function stopQuery() {
     clearTimeout(updateTimer);
     updateTimer = null;
   }
-  if (preserveSearchResults || preserveBrowseResults) {
-    // 搜索取消钩子会回滚未完成批；浏览保留当前页已展示数据，重试时全局去重。
+  if (preserveBrowseResults) {
+    // 浏览保留当前页已展示数据，重试时全局去重。
     mergePendingMessages(true);
   } else {
     pendingMessages = [];
   }
-  currentSearchProgress.value = EMPTY_SEARCH_PROGRESS();
   currentBrowseProgress.value = EMPTY_SEARCH_PROGRESS();
-  searchScanTarget.value = 0;
   // 解锁等待 complete 的 Promise；abort 后后端不会再发送终态事件。
-  cancelActiveSearchBatch?.();
-  cancelActiveSearchBatch = null;
   cancelActiveBrowsePage?.();
   cancelActiveBrowsePage = null;
   // 重置流式进度
@@ -2543,7 +1905,6 @@ onMounted(async () => {
 watch(() => props.cluster, async (newCluster, oldCluster) => {
   if (newCluster && newCluster !== selectedCluster.value) {
     stopQuery();
-    resetSearchSession();
     resetBrowseSession();
     selectedCluster.value = newCluster;
     const topicAtStart = selectedTopic.value;
@@ -2560,7 +1921,6 @@ watch(() => props.cluster, async (newCluster, oldCluster) => {
 watch(() => props.topic, async (newTopic, oldTopic) => {
   if (newTopic && newTopic !== selectedTopic.value) {
     stopQuery();
-    resetSearchSession();
     resetBrowseSession();
     selectedTopic.value = newTopic;
     const clusterAtStart = selectedCluster.value;

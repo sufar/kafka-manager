@@ -2329,10 +2329,10 @@ const STREAM_INITIAL_BATCH_SIZE: usize = 100;
 const STREAM_BATCH_SIZE: usize = 500;
 /// 流式推送每批字节数上限：大 value 查询时按条数攒批内存不可控。
 const STREAM_BATCH_BYTES: usize = 8 * 1024 * 1024;
-/// 普通浏览独立分页：首屏每分区 20 条，后续每页每分区最多 500 条。
+/// 普通浏览独立分页：首屏每分区 20 条，后续每页每分区最多 100 条。
 /// 每页创建独立 consumer，固定首页 watermark，页内仍按 100/500 流式推送。
 const BROWSE_FIRST_PAGE_SIZE: usize = 20;
-const BROWSE_PAGE_SIZE: usize = 500;
+const BROWSE_PAGE_SIZE: usize = 100;
 const BROWSE_CURSOR_VERSION: u8 = 1;
 /// 查询总时长上限：留 5s 余量，确保在前端 90s 超时前完成收尾
 const MAX_QUERY_TIME_SECS: u64 = 85;
@@ -2398,7 +2398,7 @@ fn browse_scan_newest(fetch_mode: &str, specific_offset: Option<i64>) -> bool {
 
 #[derive(Clone, Debug)]
 struct BrowseOptions {
-    /// 首页固定 20，续页固定 500；每分区还会受游标中的会话剩余额度约束。
+    /// 首页固定 20，续页固定 100；每分区还会受游标中的会话剩余额度约束。
     page_size: usize,
     cursor: Option<MessageBrowseCursor>,
 }
@@ -2504,7 +2504,7 @@ struct MessageBrowseCursor {
     end_time: Option<i64>,
     specific_offset: Option<i64>,
     max_messages: usize,
-    /// 已完成页数：0 表示首屏重试仍为 20，>=1 的续页/重试均为 500。
+    /// 已完成页数：0 表示首屏重试仍为 20，>=1 的续页/重试均为 100。
     completed_pages: u32,
     /// 显式 offset 查询固定为正向扫描，不受展示用 newest 排序影响。
     scan_newest: bool,
@@ -7214,7 +7214,7 @@ mod query_engine_tests {
     }
 
     #[test]
-    fn test_browse_page_size_is_20_then_500() {
+    fn test_browse_page_size_is_20_then_100() {
         let first = BrowseOptions::from_body(&serde_json::json!({"browse_paged": true}))
             .unwrap()
             .unwrap();
@@ -7240,7 +7240,7 @@ mod query_engine_tests {
         }))
         .unwrap()
         .unwrap();
-        assert_eq!(next.page_size, 500);
+        assert_eq!(next.page_size, 100);
         assert!(next.cursor.is_some());
 
         let mut first_page_retry = next.cursor.clone().unwrap();
@@ -7267,19 +7267,19 @@ mod query_engine_tests {
         apply_cursor_watermarks(&mut state.position, 0, 2000, true);
         assert_eq!(state.high_watermark, 1000);
         assert_eq!(state.position.end_offset, 999);
-        let (start, end) = plan_search_window(&mut state.position, 500, true).unwrap();
-        assert_eq!((start, end), (480, 979));
+        let (start, end) = plan_search_window(&mut state.position, 100, true).unwrap();
+        assert_eq!((start, end), (880, 979));
         finish_dense_browse_window(&mut state, start, end, true);
-        assert_eq!(state.position.next_offset, 479);
-        assert_eq!(state.remaining, 480);
+        assert_eq!(state.position.next_offset, 879);
+        assert_eq!(state.remaining, 880);
 
-        let tail_size = 500.min(state.remaining);
+        let tail_size = state.remaining;
         let (start, end) = plan_search_window(&mut state.position, tail_size, true).unwrap();
-        assert_eq!((start, end), (0, 479));
+        assert_eq!((start, end), (0, 879));
         finish_dense_browse_window(&mut state, start, end, true);
         assert_eq!(state.remaining, 0);
         assert!(state.position.done);
-        assert!(plan_search_window(&mut state.position, 500, true).is_none());
+        assert!(plan_search_window(&mut state.position, 100, true).is_none());
     }
 
     #[test]
@@ -7304,15 +7304,15 @@ mod query_engine_tests {
         state.remaining = 998;
         assert_eq!(
             finish_browse_window(&mut state, false, 18, true),
-            Some((480, 979))
+            Some((880, 979))
         );
-        assert_eq!(state.position.next_offset, 480);
+        assert_eq!(state.position.next_offset, 880);
         assert!(!state.position.done);
 
-        // 在扩展窗口读到 480..=497 后凑足 20 条；下一页从 498 继续当前半窗。
-        state.position.next_offset = 498;
+        // 在扩展窗口读到 880..=897 后凑足 20 条；下一页从 898 继续当前半窗。
+        state.position.next_offset = 898;
         state.remaining = 980;
-        assert_eq!(plan_search_window(&mut state.position, 500, true), Some((498, 979)));
+        assert_eq!(plan_search_window(&mut state.position, 100, true), Some((898, 979)));
         assert_eq!(state.remaining, 980);
     }
 
@@ -7321,8 +7321,8 @@ mod query_engine_tests {
         let mut state = browse_state(0, 1000, 1000, false);
         for (page_size, expected) in [
             (20, (0, 19)),
-            (500, (20, 519)),
-            (480, (520, 999)),
+            (100, (20, 119)),
+            (880, (120, 999)),
         ] {
             let (start, end) = plan_search_window(&mut state.position, page_size, false).unwrap();
             assert_eq!((start, end), expected);
@@ -7404,7 +7404,7 @@ mod query_engine_tests {
         let mut state = browse_state(0, 1000, 100, true);
         state.remaining = 80;
         cursor.partitions.insert(0, state);
-        let options = BrowseOptions { page_size: 500, cursor: Some(cursor) };
+        let options = BrowseOptions { page_size: 100, cursor: Some(cursor) };
         assert_eq!(options.total_target(100, 1), 80);
     }
 
