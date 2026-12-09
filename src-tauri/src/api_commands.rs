@@ -69,8 +69,8 @@ pub async fn message_list_stream(
     let registry_inner = registry.inner().clone();
     let cancel_for_forward = cancel_token.clone();
 
-    // 超时保护：仅作卡死兜底（分区任务自身有 85s 总上限，前端 90s 超时）。
-    // 正常结束后取消令牌已无效，无副作用
+    // 超时保护：仅作单次流式请求/浏览页卡死兜底（查询引擎每页 85s，前端每页 90s）。
+    // 多页会话没有总时限；正常结束后取消令牌已无效，无副作用
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(120)).await;
         cancel_token.cancel();

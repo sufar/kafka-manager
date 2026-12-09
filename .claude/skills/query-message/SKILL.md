@@ -49,7 +49,7 @@ MessageQueryTool.vue (查询按钮)
   - 为本次查询创建 `CancellationToken`，按 `request_id` 存入 `StreamRegistry`
   - **命令体内直接执行转发循环**（mpsc → Channel），事件流结束后命令才返回——前端 `invoke` 的 Promise 在流结束时 resolve。若 spawn 转发任务后立即返回，invoke 会提前 resolve，前端兜底逻辑补发 0 条 complete，导致界面先闪现"没数据"再渲染真实数据（2026-07-30 修复）
   - `channel.send` 失败（窗口关闭等）自动取消查询
-  - **120s 超时保护**（仅作卡死兜底；引擎自身 85s 总上限，前端 90s 超时）
+  - **120s 超时保护**（仅作单次请求/浏览页卡死兜底；引擎每页 85s，前端每页 90s，多页会话无总时限）
 - **`cancel_message_list(request_id)`**：前端点取消/abort 时触发 `token.cancel()`。
 
 ## 请求参数
@@ -81,12 +81,13 @@ let partitions_hint: Option<Vec<i32>> = body.get("partitions") /* ... */;
 
 | event | data 内容 | 说明 |
 |-------|-----------|------|
-| `start` | `{partitions, total_target, has_filter}` | 查询开始。`has_filter=true`（有搜索词或时间范围）时总数无法预估，前端进度按不确定模式展示 |
+| `start` | `{partitions, total_target, has_filter, search_mode, browse_mode}` | 查询/当前浏览页开始；浏览的 `total_target` 是本页条数上限 |
+| `browse_page_start` | `{cursor}` | 普通浏览完成 offset 窗口规划、开始 Fetch 前发送；固定本页 low/high 和 inclusive 窗口，供取消/失败重试 |
 | `batch` | `{messages[], progress, total}` | 任意分区命中即入批；首批 **100 条**，后续 **500 条**（或 8MiB）发一批；结束时补发不足一批的剩余 |
-| `complete` | `{actual_total}` | 正常结束，带实际发送条数（过滤查询时远小于 total_target） |
+| `complete` | `{actual_total, search, browse}` | 正常结束；浏览只有 `browse.page_complete=true` 才能提交 `next_cursor` 并进入下一页 |
 | `error` | `{error}` | 失败 |
 
-**流式列表不在 Rust 排序**：命中消息直接输出，由前端按当前列规则排序。`max_messages > 100` 时采用分区轮次：首轮每分区最多 20 条，后续每轮最多 100 条，直到达到该分区剩余上限；轮次只约束继续读取，不阻塞消息入批。非流式/导出仍按 `sort` 归并输出。
+**流式列表不在 Rust 排序**：命中消息直接输出，由前端按当前列规则排序。普通浏览首屏固定每分区 20 条，后续每页每分区最多 500 条；`browse_cursor` 固定 low/high watermark、每分区 `next_offset/remaining/done` 和会话总上限。compact/时间过滤导致窗口消息不足时，在同一页内继续规划窗口并 `seek`，直到凑足实际消息额度或到固定边界。每页独立 consumer + 手动 `assign`，页内仍按 100/500 流式推送，**禁止分区轮次 `pause/resume`**。非流式/导出仍按 `sort` 归并输出。
 
 ## 核心实现：单 consumer 查询引擎
 
@@ -97,7 +98,7 @@ let partitions_hint: Option<Vec<i32>> = body.get("partitions") /* ... */;
 1. **单 consumer 手动 assign 所有分区**：整个查询只占 1 条 broker 连接（旧实现 N 分区 = N 个 consumer + N 条 TCP 连接）。`assign` 时直接带起始 offset，**不需要 seek**。
 2. **同步阻塞实现 + `spawn_blocking` 包裹**：`consumer.poll` / `fetch_watermarks` / `offsets_for_times` 都是阻塞调用，绝不能直接跑在 tokio worker 线程上（旧实现的 bug：分区数 > CPU 核数时饿死所有并发请求）。
 3. **`enable.partition.eof=true`**：PartitionEOF 是"分区已读完"的 broker 权威信号——搜索/时间范围无匹配的查询从 30s+ 饥饿等待降为秒级结束。85s 总时长 / 75s 首条消息 / 30s 饥饿仅作 EOF 未触发的兜底。
-4. **两种输出策略**：流式列表命中即 `emit`，不做 K 路归并，由前端排序；`max_messages > 100` 时按首轮 20、后续 100 的分区轮次 `pause/resume`，暂停前已预取的消息按原顺序缓存，实际处理时才推进搜索游标。非流式/导出仍用堆按 `(timestamp, offset)` 归并，`desc` 用大顶堆直接降序输出。
+4. **两种输出策略**：流式列表命中即 `emit`，不做 K 路归并，由前端排序；普通浏览通过跨请求 Offset 游标分页，每页结束关闭 consumer，下一页重新 `assign`，不使用 `pause/resume`。非流式/导出仍用堆按 `(timestamp, offset)` 归并，`desc` 用大顶堆直接降序输出。
 5. **`offsets_for_times` 批量调用**：start_time / end_time 各一次 RPC 覆盖全部分区（`calculate_offsets_batch`，旧实现每分区各 2 次 RPC）。
 6. **背压与取消**：`StreamBatcher` 用 `try_send` 循环 + 取消检查（**禁止 `send().await`/`blocking_send`**——channel 满时取消信号无法唤醒，旧实现因此存在死锁/task 泄漏）。
 
@@ -109,23 +110,22 @@ let ranges = calculate_offsets_batch(&consumer, &topic, &partitions, ...)?;  // 
 consumer.assign(&tpl)?;
 loop {
     if streaming {
-        到达分区轮次额度 → pause；所有活跃分区完成本轮 → resume 下一轮
-        优先处理暂停期间预取的消息，再 poll
         范围/时间/搜索过滤 → 命中即 emit（不等其他分区）
+        浏览到达本页额度 → 完成当前页并返回游标，不暂停分区
     } else if unrepresented == 0 {
         弹出堆顶 emit  // 非流式/导出保持归并顺序
     }
     检查扫描预算与超时
     match consumer.poll(200ms) {
-        Some(Ok(msg))  => { 流式直接处理/暂停时缓存；非流式入堆；达 max_messages → 分区完成 }
-        Some(Err(PartitionEOF(p))) => { 预取缓存处理后完成分区 }
+        Some(Ok(msg))  => { 流式直接处理；非流式入堆；达本页/查询上限 → 分区完成 }
+        Some(Err(PartitionEOF(p))) => { 完成 inclusive 窗口或分区 }
         Some(Err(e))   => { 连续 50 次 → 返回错误 }
-        None           => {}
+        None           => { 周期上报等待中的分区 }
     }
 }
 ```
 
-**consumer 配置统一走 `build_query_consumer_config`**（流式/非流式/单条获取共用），`large_fetch`（max_messages > 1000）切换 50MB/10MB fetch 配额。旧实现 `max.partition.fetch.bytes` 被设两次、大批量分支的 50MB 总被覆盖回 10MB——不要再复制配置代码。
+**consumer 配置统一走 `build_query_consumer_config`**（流式/非流式/单条获取共用），`large_fetch`（非分页 max_messages > 1000 或搜索大窗口）切换 50MB/10MB fetch 配额；分页浏览按实际页大小选择，避免总预算 10000 让 20 条首屏误用大缓冲。旧实现 `max.partition.fetch.bytes` 被设两次、大批量分支的 50MB 总被覆盖回 10MB——不要再复制配置代码。
 
 **搜索零分配**：`SearchTerm`（ASCII needle 直接在原始字节上 `eq_ignore_ascii_case` 滑窗匹配；非 ASCII 回退 Unicode 小写）。旧实现每条消息 `to_lowercase()` 分配一个等长 String。
 
@@ -135,7 +135,7 @@ loop {
 
 `calculate_offsets_batch`（替代旧 `calculate_partition_offset` + `calculate_time_range_offsets`）：
 
-优先级：用户指定 `offset`（仅单分区）> 时间范围（`offsets_for_times` 批量换算）> `fetchMode`（newest: `high - max_messages`；oldest: `low`）。end offset 一律 inclusive。`start_time > end_time` → 空范围。
+优先级：用户指定 `offset`（仅单分区，保持从指定位置向前读）> 时间范围（`offsets_for_times` 批量换算）> `fetchMode`（newest: `high - page_size`；oldest: `low`）。end offset 一律 inclusive。`start_time > end_time` → 空范围。分页浏览使用 `auto.offset.reset=error`：页内 retention 导致 OffsetOutOfRange 时显式失败并从本页起始游标重试，重试前重新应用 low/high 并标记 `retention_truncated`，禁止 earliest 静默跳过。
 
 **慢集群防丢数据（2026-07-28 修复，仍然有效）**：
 
@@ -155,7 +155,8 @@ loop {
 getMessagesStream(clusterId, topic, params, {
   onStart,    // {partitions, total_target, has_filter}
   onBatch,    // (messages, progress, total) — messages 已是对象数组
-  onComplete, // {actual_total}
+  onBrowsePageStart, // (cursor) — 当前页取消/失败重试的固定快照
+  onComplete, // {actual_total, search, browse}
   onError
 }): StreamHandle
 
@@ -168,7 +169,7 @@ async getMessage(clusterId, topic, partition, offset): Promise<MessageRecord>
 
 流式客户端细节：`invoke` 的 Promise 在后端事件流结束时 resolve；若流结束但未收到 `complete`/`error` 终态事件，按已收到消息数补发 `onComplete`；`abort()` 调 `cancel_message_list`。
 
-`MessageQueryTool.vue` 渲染优化：消息先入非响应式 `pendingMessages`，定时器批量合并；首批 **100 条**立即合并并排序，后续按 `max(500, 现有条数 × 25%)` 摊平合并，减少大结果集的全量排序次数；`onComplete` 时强制合并不足一批的剩余消息。
+`MessageQueryTool.vue` 渲染优化：消息先入非响应式 `pendingMessages`，定时器批量合并。普通浏览每个后端推送批次都尽快合并排序，首屏完整后先 `nextTick` 渲染再自动请求后续页；关键词搜索首批 **100 条**立即合并，后续按 `max(500, 现有条数 × 25%)` 摊平合并。`onComplete` 时强制合并不足一批的剩余消息。浏览按 `partition+offset` 跨页/重试去重，停止或失败保留已展示消息和本页起始游标，仅完整页提交 `next_cursor`。
 
 ## 类型定义
 
@@ -205,11 +206,11 @@ export interface MessageRecord {
 4. **consumer 配置只用 `build_query_consumer_config`**，不要复制粘贴（历史 bug：重复设置互相覆盖）。
 5. **控制面调用必须带重试**：`fetch_metadata` / `fetch_watermarks` 用 `fetch_topic_partitions` / `fetch_watermarks_with_retry`，禁止单次超时后静默降级（会丢数据）。
 6. **分区完成优先用 PartitionEOF**（`enable.partition.eof=true` 已配置），不要回退到"空轮询计数"判断；85s/75s/30s 超时仅作兜底。
-7. **超时一致性**：引擎总上限 85s < 前端流式超时 90s < Tauri 兜底 120s（后端先收尾发 complete，而不是被前端杀掉）；首条消息窗口 75s 必须 > socket.timeout.ms 60s。
-8. **`max_messages` 是每分区语义**（产品决定），`total_target = max_messages × 分区数`；有搜索/时间过滤时实际条数远小于此，以 `complete.actual_total` 为准。
+7. **超时一致性**：每个请求/浏览页分别应用引擎 85s < 前端 90s < Tauri 兜底 120s（后端先收尾发 complete，而不是被前端杀掉）；多页会话不设置 90s 总上限；首条消息窗口 75s 必须 > socket.timeout.ms 60s。
+8. **`max_messages` 是每分区会话总上限**：普通浏览首页页大小为 `min(20, max_messages)`，后续为 `min(500, remaining)`；`total_target` 是当前页上限而非整个 Topic 总数。
 9. **排序职责**：流式列表不在 Rust 归并，由前端排序；非流式/导出的 `desc` 查询仍由引擎直接降序输出，不要再 reverse。
 10. **日志标识**：`[Query]`（引擎/非流式）、`[Stream]`（流式调度）。
-11. **单元测试**：`api::query_engine_tests` 覆盖搜索匹配、payload 截断（含 UTF-8 边界）、流式 20→100 配额、首批 100/后续 500 推送批次及非流式堆升降序，改动这些逻辑必须先跑测试。
+11. **单元测试**：`api::query_engine_tests` 覆盖搜索匹配、payload 截断（含 UTF-8 边界）、普通浏览 20→500 inclusive offset 分页/固定 high/retention/剩余额度/compact 跨窗口/显式 offset 正向读取、首批 100/后续 500 推送批次及非流式堆升降序，改动这些逻辑必须先跑测试。
 
 ## 版本历史
 

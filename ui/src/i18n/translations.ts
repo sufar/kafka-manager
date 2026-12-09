@@ -302,6 +302,18 @@ export interface Translation {
     searchRangeComplete: string;
     searchConditionsChanged: string;
     searchWaitingForMessages: string;
+    browsePage: string;
+    browsePageProgress: string;
+    browseLoaded: string;
+    browseWaitingPartitions: string;
+    browseAutoLoading: string;
+    browseStopped: string;
+    browseFailed: string;
+    browseComplete: string;
+    browseConditionsChanged: string;
+    browseRetentionTruncated: string;
+    retryCurrentPage: string;
+    resumeBrowse: string;
     closeSearch: string;
   };
   consumerGroups: {
@@ -1003,7 +1015,7 @@ export const translations: Record<Language, Translation> = {
       fetchMode: '获取模式',
       oldest: '最早',
       newest: '最新',
-      maxMessages: '每分区消息数（搜索首批扫描数及每批匹配上限）',
+      maxMessages: '普通浏览每分区总消息数（首屏 20、续页 500）；搜索首批扫描数及每批匹配上限',
       perPartition: '每分区',
       startTime: '开始时间',
       endTime: '结束时间',
@@ -1095,6 +1107,18 @@ export const translations: Record<Language, Translation> = {
       searchRangeComplete: '所选范围已全部扫描',
       searchConditionsChanged: '搜索条件已修改；请重新查询，或点击全量扫描按新条件开始。',
       searchWaitingForMessages: '本批暂未读取到新消息，正在自动续扫…',
+      browsePage: '第 {page} 页',
+      browsePageProgress: '本页已接收',
+      browseLoaded: '已加载总数',
+      browseWaitingPartitions: '正在等待分区',
+      browseAutoLoading: '首屏后自动逐页加载中',
+      browseStopped: '已停止，最后完成页游标已保留',
+      browseFailed: '本页失败，已展示数据保留；将从当前游标重试',
+      browseComplete: '已到达本次固定 watermark 的查询边界',
+      browseConditionsChanged: '浏览条件已修改，请重新查询。',
+      browseRetentionTruncated: '部分未读消息已被保留策略清理，游标已跳过并显式标记 retention truncated。',
+      retryCurrentPage: '重试本页',
+      resumeBrowse: '继续加载',
       closeSearch: '关闭搜索',
     },
     consumerGroups: {
@@ -1794,7 +1818,7 @@ export const translations: Record<Language, Translation> = {
       fetchMode: 'Fetch Mode',
       oldest: 'Oldest',
       newest: 'Newest',
-      maxMessages: 'Messages per partition (initial search scan and match limit per batch)',
+      maxMessages: 'Total messages per partition for browsing (20 first, then 500 per page); initial scan and per-batch match limit for search',
       perPartition: 'Per Partition',
       startTime: 'Start Time',
       endTime: 'End Time',
@@ -1886,6 +1910,18 @@ export const translations: Record<Language, Translation> = {
       searchRangeComplete: 'Selected range fully scanned',
       searchConditionsChanged: 'Search conditions changed. Run a new query, or start a full scan with the new conditions.',
       searchWaitingForMessages: 'No messages received in this batch; automatically continuing…',
+      browsePage: 'Page {page}',
+      browsePageProgress: 'Current page received',
+      browseLoaded: 'Total loaded',
+      browseWaitingPartitions: 'Waiting for partitions',
+      browseAutoLoading: 'Automatically loading pages after the first screen',
+      browseStopped: 'Stopped; the last completed page cursor is preserved',
+      browseFailed: 'Page failed; displayed data is preserved and retry uses the current cursor',
+      browseComplete: 'Reached the query boundary of the fixed watermark snapshot',
+      browseConditionsChanged: 'Browse conditions changed. Run a new query.',
+      browseRetentionTruncated: 'Some unread messages were removed by retention; the cursor skipped them and explicitly marked retention truncated.',
+      retryCurrentPage: 'Retry current page',
+      resumeBrowse: 'Continue loading',
       closeSearch: 'Close search',
     },
     consumerGroups: {

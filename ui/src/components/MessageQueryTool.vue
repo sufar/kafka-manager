@@ -22,7 +22,7 @@
       </select>
 
       <!-- 数量 -->
-      <input v-model.number="maxMessages" type="number" class="input input-bordered input-sm w-16" min="1" max="1000" :title="t.messages.maxMessages" data-tour="messages-count" />
+      <input v-model.number="maxMessages" type="number" class="input input-bordered input-sm w-16" min="1" max="10000" :title="t.messages.maxMessages" data-tour="messages-count" />
 
       <!-- 高级筛选按钮 -->
       <button
@@ -195,6 +195,41 @@
           {{ t.messages.searchRetentionTruncated }}
         </div>
       </template>
+    </div>
+
+    <!-- 普通浏览：首屏后自动逐页加载；每页独立超时，可停止并从当前游标重试。 -->
+    <div v-if="browseSession && !searchKeyword.trim()" class="px-3 py-1.5 border-b border-base-300 bg-base-100 text-xs space-y-1">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <strong>{{ browsePageLabel }}</strong>
+        <span :class="browseSession.status === 'failed' ? 'text-warning' : browseSession.status === 'complete' ? 'text-success' : 'text-info'">
+          {{ browseStatusText }}
+        </span>
+        <span v-if="loading">
+          {{ t.messages.browsePageProgress }}
+          <strong>{{ browsePageReceived.toLocaleString() }}</strong>
+          <template v-if="streamingProgress.total > 0"> / {{ streamingProgress.total.toLocaleString() }}</template>
+        </span>
+        <span>
+          {{ t.messages.browseLoaded }} <strong class="text-success">{{ messages.length.toLocaleString() }}</strong>
+        </span>
+        <span v-if="loading && browseWaitingPartitions.length > 0" class="text-warning">
+          {{ t.messages.browseWaitingPartitions }}: {{ browseWaitingPartitions.join(', ') }}
+        </span>
+        <button
+          v-if="!loading && browseSession.hasMore"
+          class="btn btn-outline btn-xs"
+          :disabled="!canResumeBrowse"
+          @click="resumeBrowse"
+        >
+          {{ browseSession.status === 'failed' ? t.messages.retryCurrentPage : t.messages.resumeBrowse }}
+        </button>
+      </div>
+      <div v-if="!browseSessionMatchesInputs" class="text-warning">
+        {{ t.messages.browseConditionsChanged }}
+      </div>
+      <div v-if="browseSession.retentionTruncated" class="text-warning">
+        {{ t.messages.browseRetentionTruncated }}
+      </div>
     </div>
 
     <!-- 状态栏 -->
@@ -610,6 +645,7 @@ import type {
   MessageSearchProgress,
   MessageSearchCompletion,
   MessageSearchStopReason,
+  MessageBrowseCompletion,
 } from '@/api/client';
 import { useToast } from '@/composables/useToast';
 import { useLanguageStore } from '@/stores/language';
@@ -642,6 +678,24 @@ interface Message {
   ts: number | null;  // timestamp
   uid: string;        // 唯一 ID，用于虚拟滚动
   vt?: boolean;       // value 被截断（可用 message.get 拉取完整内容）
+}
+
+interface BrowseSession {
+  signature: string;
+  cluster: string;
+  topic: string;
+  partition: string | number;
+  partitions: number[];
+  fetchMode: 'newest' | 'oldest';
+  maxMessages: number;
+  startTime?: number;
+  endTime?: number;
+  nextCursor?: unknown;
+  complete: boolean;
+  hasMore: boolean;
+  status: 'running' | 'stopped' | 'failed' | 'complete';
+  completedPages: number;
+  retentionTruncated: boolean;
 }
 
 /// 一个关键词搜索会话跨多个流式请求存活，游标和统计只在完整批次结束后推进。
@@ -888,7 +942,67 @@ let hasNewData = false;
 // 加载超时保护定时器
 let loadingTimeoutId: ReturnType<typeof setTimeout> | null = null;
 
-// 关键词搜索会话。普通浏览不会创建该会话，因此原有查询、排序和导出路径保持不变。
+// 普通浏览会话：只保存最后完整页的游标；失败/取消页允许重读并依靠 partition+offset 去重。
+const browseSession = ref<BrowseSession | null>(null);
+const currentBrowseProgress = ref<MessageSearchProgress>(EMPTY_SEARCH_PROGRESS());
+const browsePageReceived = ref(0);
+let browseRunId = 0;
+let cancelActiveBrowsePage: (() => void) | null = null;
+let browseMessageIds = new Set<string>();
+
+function currentBrowseSignature(): string {
+  return JSON.stringify({
+    cluster: selectedCluster.value,
+    topic: selectedTopic.value,
+    partition: selectedPartition.value,
+    fetchMode: fetchMode.value,
+    maxMessages: maxMessages.value,
+    startTime: filters.startTime,
+    endTime: filters.endTime,
+  });
+}
+
+function resetBrowseSession() {
+  browseSession.value = null;
+  currentBrowseProgress.value = EMPTY_SEARCH_PROGRESS();
+  browsePageReceived.value = 0;
+  browseMessageIds = new Set<string>();
+}
+
+const browseSessionMatchesInputs = computed(() => {
+  return !!browseSession.value && browseSession.value.signature === currentBrowseSignature();
+});
+
+const canResumeBrowse = computed(() => {
+  return !loading.value
+    && !!browseSession.value?.hasMore
+    && browseSessionMatchesInputs.value
+    && !searchKeyword.value.trim();
+});
+
+const browseWaitingPartitions = computed(() => {
+  return currentBrowseProgress.value.waiting_partitions || [];
+});
+
+const browsePageLabel = computed(() => {
+  const session = browseSession.value;
+  if (!session) return '';
+  const page = session.complete
+    ? Math.max(1, session.completedPages)
+    : session.completedPages + 1;
+  return (t.value.messages.browsePage || 'Page {page}').replace('{page}', String(page));
+});
+
+const browseStatusText = computed(() => {
+  switch (browseSession.value?.status) {
+    case 'running': return t.value.messages.browseAutoLoading;
+    case 'failed': return t.value.messages.browseFailed;
+    case 'complete': return t.value.messages.browseComplete;
+    default: return t.value.messages.browseStopped;
+  }
+});
+
+// 关键词搜索会话。普通浏览不会创建该会话，因此搜索游标与浏览游标互不影响。
 const searchSession = ref<SearchSession | null>(null);
 const currentSearchProgress = ref<MessageSearchProgress>(EMPTY_SEARCH_PROGRESS());
 const searchScanTarget = ref(0);
@@ -1006,9 +1120,11 @@ function resetMessageState() {
 // 首批 100 条立即显示；后续按 500 条/现有消息 25% 摊平合并，减少大结果集的全量排序次数。
 function mergePendingMessages(force = true) {
   if (pendingMessages.length === 0) return;
-  const mergeThreshold = !hasNewData || messages.value.length === 0
-    ? STREAM_INITIAL_BATCH_HINT
-    : Math.max(STREAM_BATCH_HINT, messages.value.length * 0.25);
+  const mergeThreshold = browseSession.value && loading.value
+    ? 1
+    : (!hasNewData || messages.value.length === 0
+      ? STREAM_INITIAL_BATCH_HINT
+      : Math.max(STREAM_BATCH_HINT, messages.value.length * 0.25));
   if (!force && pendingMessages.length < mergeThreshold) {
     return;
   }
@@ -1142,7 +1258,9 @@ function handleTopicDeleted(cluster: string, topic: string) {
   window.dispatchEvent(new CustomEvent('topic-deleted', { detail: { cluster, topic } }));
   // 如果删除的是当前正在查看的 topic，清空右侧界面
   if (cluster === selectedCluster.value && topic === selectedTopic.value) {
+    stopQuery();
     resetSearchSession();
+    resetBrowseSession();
     selectedTopic.value = '';
     messages.value = [];
     selectedMessage.value = null;
@@ -1170,8 +1288,12 @@ const canQuery = computed(() => {
 async function loadPartitions() {
   if (!selectedCluster.value || !selectedTopic.value) return;
 
+  const cluster = selectedCluster.value;
+  const topic = selectedTopic.value;
   try {
-    const detail = await apiClient.getTopicDetail(selectedCluster.value, selectedTopic.value);
+    const detail = await apiClient.getTopicDetail(cluster, topic);
+    // 异步返回时页面可能已切换，旧响应不能覆盖新 Topic 的分区。
+    if (selectedCluster.value !== cluster || selectedTopic.value !== topic) return;
     partitions.value = detail.partitions?.map((p: { id: number }) => p.id) || [];
   } catch (e) {
     console.error('Failed to fetch partitions:', e);
@@ -1194,6 +1316,7 @@ async function startNewSearch(scanAll: boolean) {
 
   stopQuery();
   resetSearchSession();
+  resetBrowseSession();
   resetMessageState();
   messages.value = [];
   selectedMessage.value = null;
@@ -1560,189 +1683,310 @@ async function closeSearch() {
   await queryMessages();
 }
 
-async function queryMessages() {
-  console.log('[MessageQueryTool] queryMessages called, canQuery:', canQuery.value, 'isAborted:', isAborted);
-  if (!canQuery.value || !validateQueryTimeFilters()) return;
+async function startNewBrowse() {
+  if (loading.value || !selectedCluster.value || !selectedTopic.value) return;
+  if (!validateQueryTimeFilters()) return;
 
-  // 带关键词时进入可续扫搜索会话；无关键词仍走原有普通浏览流程。
-  if (searchKeyword.value.trim()) {
-    await startNewSearch(false);
-    return;
-  }
-
-  resetSearchSession();
-
-  // 取消上一次的请求
   stopQuery();
-  // 重置取消标志，允许新的查询
+  resetSearchSession();
+  resetBrowseSession();
+  resetMessageState();
+  messages.value = [];
+  selectedMessage.value = null;
+  error.value = '';
   isAborted = false;
 
-  // 增加请求序列号
-  currentRequestId++;
-  const requestId = currentRequestId;
+  const startTime = filters.startTime ? parseDateTime(filters.startTime)?.getTime() : undefined;
+  const endTime = filters.endTime ? parseDateTime(filters.endTime)?.getTime() : undefined;
+  const session: BrowseSession = {
+    signature: currentBrowseSignature(),
+    cluster: selectedCluster.value,
+    topic: selectedTopic.value,
+    partition: selectedPartition.value,
+    partitions: [...partitions.value],
+    fetchMode: fetchMode.value,
+    maxMessages: Math.max(1, Math.floor(Number(maxMessages.value) || 100)),
+    startTime,
+    endTime,
+    complete: false,
+    hasMore: true,
+    status: 'running',
+    completedPages: 0,
+    retentionTruncated: false,
+  };
+  browseSession.value = session;
+  await executeBrowse(session);
+}
 
-  loading.value = true;
-  error.value = '';
-  // 保留 timestampSort 排序状态，不重置
-  resetMessageState();
-  const startTime = performance.now();
-
-  // 设置加载超时保护：90 秒后自动停止加载
-  if (loadingTimeoutId) {
-    clearTimeout(loadingTimeoutId);
+function buildBrowseParams(session: BrowseSession): Record<string, unknown> {
+  const params: Record<string, unknown> = {
+    browse_paged: true,
+    max_messages: session.maxMessages,
+    fetchMode: session.fetchMode,
+    sort: session.fetchMode === 'newest' ? 'desc' : 'asc',
+  };
+  if (session.nextCursor !== undefined) {
+    params.browse_cursor = session.nextCursor;
   }
-  loadingTimeoutId = setTimeout(() => {
-    console.warn('[MessageQueryTool] Loading timeout, forcing stop');
-    if (loading.value) {
-      stopQuery();
-      error.value = t.value.messages.queryTimeout || '查询超时，请减少查询数量或缩短时间范围';
-    }
-  }, 90000);
+  if (session.partition !== 'all') {
+    params.partition = Number(session.partition);
+  } else if (session.partitions.length > 0) {
+    params.partitions = [...session.partitions];
+  }
+  if (session.startTime !== undefined) params.start_time = session.startTime;
+  if (session.endTime !== undefined) params.end_time = session.endTime;
+  return params;
+}
 
-  try {
-    const params: any = {
-      max_messages: maxMessages.value,
-      fetchMode: fetchMode.value,
-      sort: fetchMode.value === 'newest' ? 'desc' : 'asc',
+function runBrowsePage(
+  session: BrowseSession,
+  runStartedAt: number,
+): Promise<MessageBrowseCompletion | null> {
+  return new Promise((resolve) => {
+    currentRequestId++;
+    const requestId = currentRequestId;
+    let settled = false;
+
+    const clearPageTimeout = () => {
+      if (loadingTimeoutId) {
+        clearTimeout(loadingTimeoutId);
+        loadingTimeoutId = null;
+      }
+    };
+    const finish = (result: MessageBrowseCompletion | null) => {
+      if (settled) return;
+      settled = true;
+      clearPageTimeout();
+      if (cancelActiveBrowsePage === cancel) {
+        cancelActiveBrowsePage = null;
+      }
+      resolve(result);
+    };
+    const cancel = () => finish(null);
+    cancelActiveBrowsePage = cancel;
+
+    // 当前页跨失败尝试保留已展示消息和页内去重计数；成功后才由 executeBrowse 清零。
+    pendingMessages = [];
+    hasNewData = true;
+    currentBrowseProgress.value = EMPTY_SEARCH_PROGRESS();
+    streamingProgress.value = {
+      received: browsePageReceived.value,
+      total: 0,
+      isStreaming: false,
+      filtered: false,
     };
 
-    if (selectedPartition.value !== 'all') {
-      params.partition = selectedPartition.value;
-    } else if (partitions.value.length > 0) {
-      // 透传已加载的分区列表，省掉后端一次 fetch_metadata
-      params.partitions = partitions.value;
-    }
-
-    if (searchKeyword.value.trim()) {
-      params.search = searchKeyword.value.trim();
-      params.search_in = searchIn.value;
-    }
-
-    // 时间范围筛选
-    if (filters.startTime) {
-      const startDate = parseDateTime(filters.startTime);
-      if (startDate) {
-        params.start_time = startDate.getTime();
+    // 每次尝试独立 90 秒；只取消当前页，不终止整个多页会话。
+    loadingTimeoutId = setTimeout(() => {
+      if (requestId !== currentRequestId || settled) return;
+      error.value = t.value.messages.queryTimeout;
+      if (updateTimer) {
+        clearTimeout(updateTimer);
+        updateTimer = null;
       }
-    }
-    if (filters.endTime) {
-      const endDate = parseDateTime(filters.endTime);
-      if (endDate) {
-        params.end_time = endDate.getTime();
-      }
-    }
+      // 先渲染尾批，再 abort；否则 ID 已去重但 pending 被下次尝试清空会永久缺消息。
+      mergePendingMessages(true);
+      const handle = currentAbortController;
+      currentAbortController = null;
+      handle?.abort();
+      streamingProgress.value.isStreaming = false;
+      finish(null);
+    }, 90000);
 
-    // 使用 SSE 流式获取
-    currentAbortController = apiClient.getMessagesStream(
-      selectedCluster.value,
-      selectedTopic.value,
-      params,
-      {
-        onStart: (data) => {
-          console.log('[MessageQueryTool] onStart called, isAborted:', isAborted, 'requestId:', requestId, 'currentRequestId:', currentRequestId, 'isStreaming:', streamingProgress.value.isStreaming);
-          if (requestId !== currentRequestId || isAborted) {
-            console.log('[MessageQueryTool] onStart skipped due to abort');
-            return;
-          }
-          // 防止重复设置 isStreaming = true
-          if (streamingProgress.value.isStreaming) {
-            console.log('[MessageQueryTool] onStart skipped, already streaming');
-            return;
-          }
-          streamingProgress.value = { received: 0, total: data.total_target, isStreaming: true, filtered: !!data.has_filter };
-          console.log('[MessageQueryTool] onStart set isStreaming = true');
+    try {
+      currentAbortController = apiClient.getMessagesStream(
+        session.cluster,
+        session.topic,
+        buildBrowseParams(session),
+        {
+          onStart: (data) => {
+            if (requestId !== currentRequestId || isAborted || settled || browseSession.value !== session) return;
+            streamingProgress.value = {
+              received: browsePageReceived.value,
+              total: data.total_target,
+              isStreaming: true,
+              filtered: false,
+            };
+            currentBrowseProgress.value.partitions_total = data.partitions;
+            currentBrowseProgress.value.waiting_partitions = session.partition === 'all'
+              ? [...session.partitions]
+              : [Number(session.partition)];
+          },
+          onBatch: (newMessages, _progress, total) => {
+            if (requestId !== currentRequestId || isAborted || settled || browseSession.value !== session) return;
+            streamingProgress.value.total = total;
+            streamingProgress.value.isStreaming = true;
+            lastQueryTime.value = Math.round(performance.now() - runStartedAt);
+            for (const msg of newMessages) {
+              const uid = `${msg.partition}-${msg.offset}`;
+              // 网络重试从最后完成页游标重读；跨页和跨尝试都按 partition+offset 去重。
+              if (browseMessageIds.has(uid)) continue;
+              browseMessageIds.add(uid);
+              browsePageReceived.value += 1;
+              pendingMessages.push({
+                p: msg.partition,
+                o: msg.offset,
+                k: msg.key || '',
+                v: msg.value || '',
+                ts: msg.timestamp || null,
+                uid,
+                vt: msg.value_truncated || undefined,
+              });
+            }
+            streamingProgress.value.received = browsePageReceived.value;
+            scheduleUpdate();
+          },
+          onProgress: (progress) => {
+            if (requestId !== currentRequestId || isAborted || settled || browseSession.value !== session) return;
+            currentBrowseProgress.value = { ...progress };
+            lastQueryTime.value = Math.round(performance.now() - runStartedAt);
+          },
+          onBrowsePageStart: (cursor) => {
+            if (requestId !== currentRequestId || isAborted || settled || browseSession.value !== session) return;
+            // Fetch 前即固定本页边界；首屏未完成就取消/失败时也从同一 high 重试。
+            session.nextCursor = cursor;
+          },
+          onComplete: (data) => {
+            if (requestId !== currentRequestId || isAborted || settled || browseSession.value !== session) {
+              finish(null);
+              return;
+            }
+            if (updateTimer) {
+              clearTimeout(updateTimer);
+              updateTimer = null;
+            }
+            mergePendingMessages(true);
+            streamingProgress.value.isStreaming = false;
+            currentAbortController = null;
+            lastQueryTime.value = Math.round(performance.now() - runStartedAt);
+
+            const summary = data.browse;
+            if (summary) {
+              session.retentionTruncated ||= summary.retention_truncated;
+            }
+            const validSummary = summary
+              && summary.page_complete
+              && ['complete', 'page_complete'].includes(summary.stop_reason)
+              && (!summary.has_more || summary.next_cursor !== undefined)
+              && (summary.made_progress || !summary.has_more);
+            if (!validSummary) {
+              error.value = summary?.stop_reason === 'timeout'
+                ? t.value.messages.queryTimeout
+                : t.value.messages.queryFailed;
+              finish(null);
+              return;
+            }
+
+            // 只有完整页才提交游标；timeout/cancelled 的候选位置绝不覆盖最后完成页。
+            session.nextCursor = summary.next_cursor;
+            session.complete = summary.complete;
+            session.hasMore = summary.has_more;
+            finish(summary);
+          },
+          onError: (err) => {
+            if (requestId !== currentRequestId || isAborted || settled || browseSession.value !== session) {
+              finish(null);
+              return;
+            }
+            error.value = err;
+            if (updateTimer) {
+              clearTimeout(updateTimer);
+              updateTimer = null;
+            }
+            mergePendingMessages(true);
+            streamingProgress.value.isStreaming = false;
+            currentAbortController = null;
+            finish(null);
+          },
         },
-        onBatch: (newMessages, progress, total) => {
-          if (requestId !== currentRequestId || isAborted) return;
-          // 更新进度
-          streamingProgress.value.received = progress;
-          streamingProgress.value.total = total;
-          lastQueryTime.value = Math.round(performance.now() - startTime);
-          // 追加到非响应式缓存数组 - 使用紧凑格式减少内存
-          for (const msg of newMessages) {
-            pendingMessages.push({
-              p: msg.partition,
-              o: msg.offset,
-              k: msg.key || '',
-              v: msg.value || '',
-              ts: msg.timestamp || null,
-              uid: `${msg.partition}-${msg.offset}`,
-              vt: msg.value_truncated || undefined,
-            });
-          }
-          // 批量调度 UI 更新
-          scheduleUpdate();
-        },
-        onComplete: (data) => {
-          if (requestId !== currentRequestId || isAborted) {
-            console.log('[MessageQueryTool] onComplete skipped, requestId:', requestId, 'currentRequestId:', currentRequestId, 'isAborted:', isAborted);
-            return;
-          }
-          // 处理剩余未渲染的消息（强制合并）
-          if (updateTimer) {
-            clearTimeout(updateTimer);
-            updateTimer = null;
-          }
-          mergePendingMessages(true);
-          // 查询结束但没有任何新数据 → 清空旧列表，展示"无数据"
-          if (!hasNewData) {
-            messages.value = [];
-          }
-          // 再次检查取消状态，防止在执行过程中被取消
-          if (isAborted) {
-            console.log('[MessageQueryTool] onComplete skipped after processing, isAborted:', isAborted);
-            return;
-          }
-          loading.value = false;
-          streamingProgress.value.isStreaming = false;
-          // 更新实际总数（如果与 target 不同）
-          if (data?.actual_total && data.actual_total !== streamingProgress.value.total) {
-            streamingProgress.value.total = data.actual_total;
-          }
-          // 清除 currentAbortController
-          currentAbortController = null;
-          lastQueryTime.value = Math.round(performance.now() - startTime);
-          // 清除加载超时定时器
-          if (loadingTimeoutId) {
-            clearTimeout(loadingTimeoutId);
-            loadingTimeoutId = null;
-          }
-          console.log(`[SSE] Complete: total=${messages.value.length}, actual_total from backend=${data?.actual_total}`);
-        },
-        onError: (err) => {
-          if (requestId !== currentRequestId || isAborted) return;
-          error.value = err;
-          // 再次检查取消状态
-          if (isAborted) return;
-          loading.value = false;
-          streamingProgress.value.isStreaming = false;
-          // 不清除 currentAbortController，让 stopQuery 处理
-          // 清除加载超时定时器
-          if (loadingTimeoutId) {
-            clearTimeout(loadingTimeoutId);
-            loadingTimeoutId = null;
-          }
+      );
+    } catch (e: any) {
+      if (!isAborted) {
+        error.value = e?.message || t.value.messages.queryFailed;
+        streamingProgress.value.isStreaming = false;
+      }
+      finish(null);
+    }
+  });
+}
+
+async function executeBrowse(session: BrowseSession) {
+  const runId = ++browseRunId;
+  const runStartedAt = performance.now();
+  session.status = 'running';
+  loading.value = true;
+  error.value = '';
+  isAborted = false;
+
+  try {
+    // 同一时刻只有一个后台分页任务；每页成功后才推进到下一页。
+    while (browseSession.value === session && session.hasMore && runId === browseRunId
+      && browseSessionMatchesInputs.value) {
+      const summary = await runBrowsePage(session, runStartedAt);
+      if (!summary || runId !== browseRunId || isAborted) {
+        if (runId === browseRunId && !isAborted && browseSession.value === session) {
+          session.status = 'failed';
         }
+        break;
       }
-    );
-  } catch (e: any) {
-    // 只有在未被取消的情况下才更新状态（stopQuery 已经更新过状态）
-    if (!isAborted) {
-      console.error('Query failed:', e);
-      error.value = e.message || t.value.messages.queryFailed;
+
+      session.completedPages += 1;
+      browsePageReceived.value = 0;
+      currentBrowseProgress.value = EMPTY_SEARCH_PROGRESS();
+      streamingProgress.value.received = 0;
+      if (summary.complete || !summary.has_more) {
+        session.complete = true;
+        session.hasMore = false;
+        session.status = 'complete';
+        break;
+      }
+      // 首屏先完成一次 Vue 渲染，再启动 500 条/分区的后台页。
+      await nextTick();
+    }
+    if (runId === browseRunId && session.status === 'running' && browseSession.value === session) {
+      session.status = session.complete ? 'complete' : 'stopped';
+    }
+  } finally {
+    if (runId === browseRunId) {
       loading.value = false;
       streamingProgress.value.isStreaming = false;
+      currentAbortController = null;
+      currentBrowseProgress.value = EMPTY_SEARCH_PROGRESS();
+      if (loadingTimeoutId) {
+        clearTimeout(loadingTimeoutId);
+        loadingTimeoutId = null;
+      }
     }
-    // 用户取消时，stopQuery 已经更新了状态，不需要重复更新
+  }
+}
+
+async function resumeBrowse() {
+  if (!canResumeBrowse.value || !browseSession.value) return;
+  error.value = '';
+  await executeBrowse(browseSession.value);
+}
+
+async function queryMessages() {
+  console.log('[MessageQueryTool] queryMessages called, canQuery:', canQuery.value, 'isAborted:', isAborted);
+  if (!canQuery.value) return;
+  if (searchKeyword.value.trim()) {
+    await startNewSearch(false);
+  } else {
+    await startNewBrowse();
   }
 }
 
 function stopQuery() {
   console.log('[MessageQueryTool] stopQuery called, isAborted:', isAborted, 'currentAbortController:', currentAbortController);
-  // 停止必须同时中断自动续扫，但保留搜索会话、游标和已经展示的结果。
+  // 停止必须同时中断自动续扫/分页，但保留会话、最后完成游标和已经展示的结果。
   autoContinue = false;
   searchRunId++;
+  browseRunId++;
   const preserveSearchResults = !!searchSession.value;
+  const preserveBrowseResults = !!browseSession.value;
+  if (browseSession.value?.status === 'running') {
+    browseSession.value.status = 'stopped';
+  }
   // 取消 SSE 请求
   if (currentAbortController) {
     currentAbortController.abort();
@@ -1763,18 +2007,20 @@ function stopQuery() {
     clearTimeout(updateTimer);
     updateTimer = null;
   }
-  if (preserveSearchResults) {
-    // 先合并已到前端的数据；runSearchBatch 的取消钩子随后会回滚整个未完成批次，
-    // 仅保留最后 complete 游标对应的结果。
+  if (preserveSearchResults || preserveBrowseResults) {
+    // 搜索取消钩子会回滚未完成批；浏览保留当前页已展示数据，重试时全局去重。
     mergePendingMessages(true);
   } else {
     pendingMessages = [];
   }
   currentSearchProgress.value = EMPTY_SEARCH_PROGRESS();
+  currentBrowseProgress.value = EMPTY_SEARCH_PROGRESS();
   searchScanTarget.value = 0;
-  // 解锁等待 complete 的搜索 Promise；abort 后后端不会再发送终态事件。
+  // 解锁等待 complete 的 Promise；abort 后后端不会再发送终态事件。
   cancelActiveSearchBatch?.();
   cancelActiveSearchBatch = null;
+  cancelActiveBrowsePage?.();
+  cancelActiveBrowsePage = null;
   // 重置流式进度
   streamingProgress.value = { received: 0, total: 0, isStreaming: false };
   // 设置取消标志（放在最后，阻止后续回调）
@@ -2295,15 +2541,13 @@ onMounted(async () => {
 // 监听 props 变化
 watch(() => props.cluster, async (newCluster, oldCluster) => {
   if (newCluster && newCluster !== selectedCluster.value) {
-    resetSearchSession();
-    // 如果当前处于取消状态，不执行查询
-    if (isAborted) {
-      console.log('[Watch] cluster: skipped due to isAborted');
-      return;
-    }
     stopQuery();
+    resetSearchSession();
+    resetBrowseSession();
     selectedCluster.value = newCluster;
+    const topicAtStart = selectedTopic.value;
     await loadPartitions();
+    if (selectedCluster.value !== newCluster || selectedTopic.value !== topicAtStart) return;
     if (selectedCluster.value && selectedTopic.value) {
       // 记录浏览历史
       recordHistory();
@@ -2314,18 +2558,16 @@ watch(() => props.cluster, async (newCluster, oldCluster) => {
 
 watch(() => props.topic, async (newTopic, oldTopic) => {
   if (newTopic && newTopic !== selectedTopic.value) {
-    resetSearchSession();
-    // 如果当前处于取消状态，不执行查询
-    if (isAborted) {
-      console.log('[Watch] topic: skipped due to isAborted');
-      return;
-    }
     stopQuery();
+    resetSearchSession();
+    resetBrowseSession();
     selectedTopic.value = newTopic;
+    const clusterAtStart = selectedCluster.value;
     selectedPartition.value = 'all';
     partitions.value = [];
     messages.value = [];
     await loadPartitions();
+    if (selectedTopic.value !== newTopic || selectedCluster.value !== clusterAtStart) return;
     if (selectedCluster.value && selectedTopic.value) {
       // 记录浏览历史
       recordHistory();
@@ -2336,23 +2578,19 @@ watch(() => props.topic, async (newTopic, oldTopic) => {
 
 // 监听路由参数变化（从左侧菜单树点击分区）
 watch(() => route.query.partition, async (partition, oldPartition) => {
-  // 如果当前处于取消状态，不处理分区变化
-  if (isAborted) {
-    console.log('[Watch] partition: skipped due to isAborted');
-    return;
-  }
+  let nextPartition: string | number = 'all';
   if (partition && typeof partition === 'string') {
     const partitionNum = parseInt(partition, 10);
     if (!isNaN(partitionNum)) {
-      selectedPartition.value = partitionNum;
-      // 重新查询消息
-      if (selectedCluster.value && selectedTopic.value) {
-        await queryMessages();
-      }
+      nextPartition = partitionNum;
     }
-  } else {
-    // 没有分区参数，重置为全部
-    selectedPartition.value = 'all';
+  }
+  if (selectedPartition.value === nextPartition) return;
+  selectedPartition.value = nextPartition;
+  // 活动分页/搜索不能因 loading 直接丢掉分区切换；先取消旧请求再按新条件查询。
+  if (selectedCluster.value && selectedTopic.value) {
+    stopQuery();
+    await queryMessages();
   }
 });
 

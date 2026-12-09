@@ -31,6 +31,8 @@ export interface MessageSearchProgress {
   matched_messages: number;
   partitions_completed: number;
   partitions_total: number;
+  /** 当前请求仍在等待的分区（浏览页用于显示慢分区）。 */
+  waiting_partitions?: number[];
   elapsed_ms: number;
 }
 
@@ -56,9 +58,31 @@ export interface MessageSearchCompletion extends MessageSearchProgress {
   retention_truncated: boolean;
 }
 
+export type MessageBrowseStopReason =
+  | 'complete'
+  | 'page_complete'
+  | 'timeout'
+  | 'cancelled'
+  | 'client_closed';
+
+/** 普通浏览的一页结果；失败页不返回可提交的新游标。 */
+export interface MessageBrowseCompletion {
+  page_complete: boolean;
+  complete: boolean;
+  has_more: boolean;
+  next_cursor?: unknown;
+  made_progress: boolean;
+  partitions_completed: number;
+  partitions_total: number;
+  stop_reason: MessageBrowseStopReason;
+  retention_truncated: boolean;
+  elapsed_ms: number;
+}
+
 export interface MessagesStreamComplete {
   actual_total: number;
   search?: MessageSearchCompletion | null;
+  browse?: MessageBrowseCompletion | null;
 }
 
 /// 流式查询句柄（替代原 AbortController，abort 通过 IPC 取消后端查询）
@@ -502,6 +526,8 @@ class ApiClient {
       start_time?: number;
       end_time?: number;
       fetchMode?: 'oldest' | 'newest';
+      browse_paged?: boolean;
+      browse_cursor?: unknown;
       search_cursor?: unknown;
       scan_batch_size?: number;
       max_scan_messages?: number;
@@ -515,10 +541,13 @@ class ApiClient {
         total_target: number;
         has_filter?: boolean;
         search_mode?: boolean;
+        browse_mode?: boolean;
         scan_target?: number | null;
       }) => void;
       onBatch?: (messages: import('@/types/api').MessageRecord[], progress: number, total: number) => void;
       onProgress?: (data: MessageSearchProgress) => void;
+      /** 每页 Fetch 前的起始游标；仅用于当前页取消/失败重试。 */
+      onBrowsePageStart?: (cursor: unknown) => void;
       onComplete?: (data: MessagesStreamComplete) => void;
       onError?: (error: string) => void;
     }
@@ -550,6 +579,9 @@ class ApiClient {
           break;
         case 'progress':
           callbacks?.onProgress?.(parsed);
+          break;
+        case 'browse_page_start':
+          callbacks?.onBrowsePageStart?.(parsed.cursor);
           break;
         case 'complete':
           terminalReceived = true;
