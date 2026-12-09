@@ -35,7 +35,7 @@ use crate::telemetry;
 use crate::AppState;
 use crate::RefreshState;
 use serde_json::Value;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -2307,9 +2307,9 @@ async fn handle_message_list(state: AppState, body: Value) -> Result<Value> {
 //    metadata / offsets_for_times 批量完成（原实现每分区一个 consumer + 一条 TCP 连接）
 // 2. enable.partition.eof=true：以 broker 的 PartitionEOF 作为分区读完的权威信号，
 //    搜索/时间范围无匹配时秒级结束（原实现要靠 30s+ 饥饿等待兜底）
-// 3. K 路归并：分区内的消息按 offset 顺序到达，堆顶只有在所有活跃分区都有候选时才弹出，
-//    保证全局按 (timestamp, offset) 有序输出；desc 用大顶堆直接降序输出，
-//    前端无需再整体反转
+// 3. 输出策略：流式列表由前端排序，命中即输出；per-partition > 100 时按
+//    首轮 20、后续 100 的分区轮次 pause/resume，预取消息缓存到下一轮。
+//    非流式/导出保留 K 路归并，按 (timestamp, offset) 有序输出。
 // 4. 引擎为同步阻塞实现，调用方必须用 spawn_blocking 包裹，
 //    避免 consumer.poll 阻塞 tokio worker 线程（原实现直接跑在 worker 上）
 // ============================================================
@@ -2317,10 +2317,27 @@ async fn handle_message_list(state: AppState, body: Value) -> Result<Value> {
 /// 列表内联 value 上限（128KB）：超出则截断并置 value_truncated 标记，
 /// 前端通过 message.get 按需拉取完整内容
 const MAX_INLINE_VALUE_BYTES: usize = 128 * 1024;
-/// 流式推送每批消息条数
+/// 流式推送：首批 100 条快速显示，后续每批 500 条降低 IPC 与前端排序频率。
+/// 任意分区有消息即可凑批，不等待所有分区就绪。
+const STREAM_INITIAL_BATCH_SIZE: usize = 100;
 const STREAM_BATCH_SIZE: usize = 500;
-/// 流式推送每批字节数上限：大 value 查询时按条数攒批内存不可控（500×128KB≈64MB/批）
+/// 流式推送每批字节数上限：大 value 查询时按条数攒批内存不可控。
 const STREAM_BATCH_BYTES: usize = 8 * 1024 * 1024;
+/// per-partition 超过 100 时，首轮每分区先取 20 条，后续每轮最多取 100 条。
+const STREAM_INITIAL_PARTITION_QUOTA: usize = 20;
+const STREAM_PARTITION_QUOTA: usize = 100;
+
+fn initial_stream_partition_quota(max_messages: usize) -> usize {
+    if max_messages > STREAM_PARTITION_QUOTA {
+        max_messages.min(STREAM_INITIAL_PARTITION_QUOTA)
+    } else {
+        max_messages
+    }
+}
+
+fn next_stream_partition_quota(remaining: usize) -> usize {
+    remaining.min(STREAM_PARTITION_QUOTA)
+}
 /// 查询总时长上限：留 5s 余量，确保在前端 90s 超时前完成收尾
 const MAX_QUERY_TIME_SECS: u64 = 85;
 /// 收到首条消息前的等待上限（必须超过 socket.timeout.ms=60s，慢 broker 的首个 Fetch 才有机会完成）
@@ -3067,12 +3084,16 @@ struct QueryParams {
     truncate_value: Option<usize>,
     /// 分区解析完成回调（流式路径用来推迟发送 start 事件，带上准确的分区数）
     on_partitions_resolved: Option<Box<dyn FnOnce(usize) + Send>>,
+    /// 流式列表由前端排序：命中即输出，并按 20 → 100 的分区轮次调度。
+    /// 非流式/导出为 false，保留 K 路归并的有序输出。
+    streaming_unordered: bool,
     /// 仅交互式关键词搜索启用；普通浏览和非流式导出保持原行为。
     search_options: Option<SearchOptions>,
     progress_callback: Option<Box<dyn FnMut(SearchProgress) + Send>>,
 }
 
-/// 消息查询引擎：单 consumer 读取所有分区 + K 路归并有序输出
+/// 消息查询引擎：单 consumer 读取所有分区。
+/// 流式列表命中即输出并按分区轮次调度；非流式/导出保留 K 路归并有序输出。
 /// 阻塞实现，调用方必须用 spawn_blocking 包裹。返回发送条数及可选搜索进度/游标。
 fn run_message_query(
     mut params: QueryParams,
@@ -3201,6 +3222,12 @@ fn run_message_query(
         remaining: usize,
         done: bool,
         in_heap: usize,
+        /// 流式分区轮次：remaining 是总剩余额度，round_remaining 是本轮剩余额度。
+        round_remaining: usize,
+        waiting_round: bool,
+        /// pause 前已预取的消息按原顺序暂存，游标要到实际处理时才推进。
+        deferred: VecDeque<rdkafka::message::OwnedMessage>,
+        eof_pending: bool,
         search: Option<PartitionSearchCursor>,
     }
     let mut states: Vec<PState> = Vec::with_capacity(params.partitions.len());
@@ -3228,6 +3255,10 @@ fn run_message_query(
             remaining: params.max_messages,
             done,
             in_heap: 0,
+            round_remaining: initial_stream_partition_quota(params.max_messages),
+            waiting_round: false,
+            deferred: VecDeque::new(),
+            eof_pending: false,
             search,
         });
         part_index.insert(p, states.len() - 1);
@@ -3252,9 +3283,17 @@ fn run_message_query(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(prepare_search_term);
+    let streaming_unordered = params.streaming_unordered;
+    let staged_streaming =
+        streaming_unordered && params.max_messages > STREAM_PARTITION_QUOTA;
     let desc = params.is_desc;
-    let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(states.len());
-    let mut unrepresented = active_count;
+    let mut heap: BinaryHeap<HeapEntry> = if streaming_unordered {
+        BinaryHeap::new()
+    } else {
+        BinaryHeap::with_capacity(states.len())
+    };
+    let mut unrepresented = if streaming_unordered { 0 } else { active_count };
+    let mut waiting_rounds = 0usize;
     let mut sent = 0usize;
     let mut matched_messages = 0usize;
     let mut scanned_messages = 0usize;
@@ -3274,7 +3313,13 @@ fn run_message_query(
             if !st.done {
                 st.done = true;
                 active_count -= 1;
-                if st.in_heap == 0 {
+                if st.waiting_round {
+                    st.waiting_round = false;
+                    waiting_rounds -= 1;
+                }
+                st.deferred.clear();
+                st.eof_pending = false;
+                if !streaming_unordered && st.in_heap == 0 {
                     unrepresented -= 1;
                 }
             }
@@ -3287,6 +3332,18 @@ fn run_message_query(
                 completed_windows += 1;
             }
             mark_done!($idx);
+        }};
+    }
+    macro_rules! pause_partition_round {
+        ($idx:expr) => {{
+            let st = &mut states[$idx];
+            if !st.done && !st.waiting_round {
+                let mut pause_tpl = TopicPartitionList::new();
+                pause_tpl.add_partition(&params.topic, st.partition);
+                consumer.pause(&pause_tpl)?;
+                st.waiting_round = true;
+                waiting_rounds += 1;
+            }
         }};
     }
     macro_rules! report_progress {
@@ -3308,15 +3365,173 @@ fn run_message_query(
         }};
     }
 
-    while active_count > 0 {
+    // BorrowedMessage（poll）与 OwnedMessage（暂停期间预取）共用同一处理逻辑。
+    // 特别是搜索游标只在实际处理时推进；未处理的预取消息会在续扫时重新拉取。
+    macro_rules! process_message {
+        ($label:lifetime, $msg:expr) => {{
+            let msg = $msg;
+            total_bytes = total_bytes.saturating_add(
+                (msg.payload().map_or(0, |p| p.len()) + msg.key().map_or(0, |k| k.len())) as u64,
+            );
+
+            let idx = match part_index.get(&msg.partition()) {
+                Some(&i) => i,
+                None => continue $label,
+            };
+            if states[idx].done {
+                continue $label;
+            }
+            let msg_offset = msg.offset();
+            if msg_offset < states[idx].start_offset {
+                continue $label;
+            }
+            if msg_offset > states[idx].end_offset {
+                if states[idx].search.is_some() {
+                    finish_search_window!(idx);
+                } else {
+                    mark_done!(idx);
+                }
+                continue $label;
+            }
+
+            if states[idx].search.is_some() {
+                scanned_messages += 1;
+                if let Some(cursor) = states[idx].search.as_mut() {
+                    cursor.next_offset = msg_offset.saturating_add(1);
+                }
+            }
+
+            let ts = msg.timestamp().to_millis();
+            let mut matches = true;
+            if let (Some(start), Some(t)) = (params.start_time, ts) {
+                if t < start {
+                    matches = false;
+                }
+            }
+            if let (Some(end), Some(t)) = (params.end_time, ts) {
+                if t > end {
+                    if states[idx].search.is_none() {
+                        // 普通浏览保留原有的时间单调性快速结束优化。
+                        mark_done!(idx);
+                        continue $label;
+                    }
+                    // 搜索必须按 offset 游标完整扫描，不能因乱序时间戳漏消息。
+                    matches = false;
+                }
+            }
+            if matches {
+                if let Some(term) = &search_term {
+                    matches = message_matches_search(
+                        msg.key(),
+                        msg.payload(),
+                        term,
+                        params.search_in.as_deref(),
+                    );
+                }
+            }
+
+            if matches {
+                let (key, _) = convert_payload(msg.key(), None);
+                let (value, value_truncated) =
+                    convert_payload(msg.payload(), params.truncate_value);
+                let kafka_msg = crate::kafka::consumer::KafkaMessage {
+                    partition: msg.partition(),
+                    offset: msg_offset,
+                    key,
+                    value,
+                    timestamp: ts,
+                    value_truncated,
+                };
+                let (reached_limit, round_complete) = {
+                    let st = &mut states[idx];
+                    st.remaining -= 1;
+                    if staged_streaming {
+                        st.round_remaining -= 1;
+                    }
+                    (st.remaining == 0, staged_streaming && st.round_remaining == 0)
+                };
+                matched_messages += 1;
+
+                if streaming_unordered {
+                    // 流式列表由前端排序：任何分区命中都立即进入推送批次。
+                    sent += 1;
+                    if let Emit::Stop = emit(kafka_msg) {
+                        stopped = true;
+                        stop_reason = Some("client_closed");
+                        break $label;
+                    }
+                } else {
+                    // 非流式/导出仍按 (timestamp, offset) 做 K 路归并。
+                    let st = &mut states[idx];
+                    if st.in_heap == 0 {
+                        unrepresented -= 1;
+                    }
+                    st.in_heap += 1;
+                    heap.push(HeapEntry {
+                        desc,
+                        timestamp: ts,
+                        offset: msg_offset,
+                        part: idx,
+                        msg: kafka_msg,
+                    });
+                }
+
+                if reached_limit {
+                    mark_done!(idx);
+                } else if round_complete {
+                    pause_partition_round!(idx);
+                }
+            }
+
+            // 到达 inclusive 窗口尾即可结束，无需再等待下一条或 PartitionEOF。
+            if states[idx].search.is_some() && msg_offset >= states[idx].end_offset {
+                finish_search_window!(idx);
+            }
+            if last_progress_at.elapsed() >= Duration::from_millis(500) {
+                report_progress!();
+                last_progress_at = Instant::now();
+            }
+        }};
+    }
+
+    'query_loop: while active_count > 0 {
         if cancel.is_cancelled() {
             tracing::info!("[Query] cancelled by client, sent={}", sent);
             stop_reason = Some("cancelled");
             break;
         }
 
-        // 所有活跃分区都有候选时才弹出，保证批内全局时间有序。
-        if unrepresented == 0 {
+        if staged_streaming {
+            // 暂停期间可能已经收到 EOF；必须先处理完此前缓存的消息再完成分区。
+            let mut idx = 0;
+            while idx < states.len() {
+                if states[idx].eof_pending && states[idx].deferred.is_empty() {
+                    mark_done!(idx);
+                }
+                idx += 1;
+            }
+            if active_count == 0 {
+                break;
+            }
+
+            // 一轮中的所有活跃分区都达到额度后，统一释放下一轮 100 条额度。
+            // 这只是继续读取的门槛，消息输出始终直出，不等待该条件。
+            if waiting_rounds == active_count {
+                let mut resume_tpl = TopicPartitionList::new();
+                for st in &mut states {
+                    if !st.done && st.waiting_round {
+                        st.round_remaining = next_stream_partition_quota(st.remaining);
+                        st.waiting_round = false;
+                        resume_tpl.add_partition(&params.topic, st.partition);
+                    }
+                }
+                waiting_rounds = 0;
+                consumer.resume(&resume_tpl)?;
+            }
+        }
+
+        if !streaming_unordered && unrepresented == 0 {
+            // 非流式/导出：所有活跃分区都有候选时才弹出，保持原有归并顺序。
             if let Some(top) = heap.pop() {
                 let st = &mut states[top.part];
                 st.in_heap -= 1;
@@ -3379,6 +3594,20 @@ fn run_message_query(
             break;
         }
 
+        if staged_streaming {
+            // 恢复轮次后优先处理暂停期间预取的消息，避免新 poll 越过旧 offset。
+            let pending_idx = states.iter().enumerate().find_map(|(idx, st)| {
+                (!st.done && !st.waiting_round && !st.deferred.is_empty()).then_some(idx)
+            });
+            if let Some(idx) = pending_idx {
+                let msg = states[idx].deferred.pop_front().unwrap_or_else(|| {
+                    unreachable!("pending partition must contain a message")
+                });
+                process_message!('query_loop, msg);
+                continue 'query_loop;
+            }
+        }
+
         match consumer.poll(Duration::from_millis(200)) {
             Some(Ok(msg)) => {
                 if !got_any {
@@ -3387,111 +3616,25 @@ fn run_message_query(
                 got_any = true;
                 last_msg_at = Instant::now();
                 consecutive_errors = 0;
-                total_bytes =
-                    total_bytes.saturating_add((msg.payload_len() + msg.key_len()) as u64);
 
-                let idx = match part_index.get(&msg.partition()) {
-                    Some(&i) => i,
-                    None => continue,
-                };
-                if states[idx].done {
-                    continue;
-                }
-                let msg_offset = msg.offset();
-                if msg_offset < states[idx].start_offset {
-                    continue;
-                }
-                if msg_offset > states[idx].end_offset {
-                    if states[idx].search.is_some() {
-                        finish_search_window!(idx);
-                    } else {
-                        mark_done!(idx);
-                    }
-                    continue;
-                }
-
-                if states[idx].search.is_some() {
-                    scanned_messages += 1;
-                    if let Some(cursor) = states[idx].search.as_mut() {
-                        cursor.next_offset = msg_offset.saturating_add(1);
-                    }
-                }
-
-                let ts = msg.timestamp().to_millis();
-                let mut matches = true;
-                if let (Some(start), Some(t)) = (params.start_time, ts) {
-                    if t < start {
-                        matches = false;
-                    }
-                }
-                if let (Some(end), Some(t)) = (params.end_time, ts) {
-                    if t > end {
-                        if states[idx].search.is_none() {
-                            // 普通浏览保留原有的时间单调性快速结束优化。
-                            mark_done!(idx);
-                            continue;
+                if staged_streaming {
+                    if let Some(&idx) = part_index.get(&msg.partition()) {
+                        if !states[idx].done && states[idx].waiting_round {
+                            // pause 前已预取的消息仍可能由 poll 返回；缓存而不是丢弃。
+                            states[idx].deferred.push_back(msg.detach());
+                            continue 'query_loop;
                         }
-                        // 搜索必须按 offset 游标完整扫描，不能因乱序时间戳漏消息。
-                        matches = false;
                     }
                 }
-                if matches {
-                    if let Some(term) = &search_term {
-                        matches = message_matches_search(
-                            msg.key(),
-                            msg.payload(),
-                            term,
-                            params.search_in.as_deref(),
-                        );
-                    }
-                }
-
-                if matches {
-                    let (key, _) = convert_payload(msg.key(), None);
-                    let (value, value_truncated) =
-                        convert_payload(msg.payload(), params.truncate_value);
-                    let kafka_msg = crate::kafka::consumer::KafkaMessage {
-                        partition: msg.partition(),
-                        offset: msg_offset,
-                        key,
-                        value,
-                        timestamp: ts,
-                        value_truncated,
-                    };
-                    let st = &mut states[idx];
-                    if st.in_heap == 0 {
-                        unrepresented -= 1;
-                    }
-                    st.in_heap += 1;
-                    st.remaining -= 1;
-                    let reached_limit = st.remaining == 0;
-                    matched_messages += 1;
-                    heap.push(HeapEntry {
-                        desc,
-                        timestamp: ts,
-                        offset: msg_offset,
-                        part: idx,
-                        msg: kafka_msg,
-                    });
-                    if reached_limit {
-                        mark_done!(idx);
-                    }
-                }
-
-                // 到达 inclusive 窗口尾即可结束，无需再等待下一条或 PartitionEOF。
-                if states[idx].search.is_some() && msg_offset >= states[idx].end_offset {
-                    finish_search_window!(idx);
-                }
-                if last_progress_at.elapsed() >= Duration::from_millis(500) {
-                    report_progress!();
-                    last_progress_at = Instant::now();
-                }
+                process_message!('query_loop, msg);
             }
             Some(Err(rdkafka::error::KafkaError::PartitionEOF(p))) => {
                 if let Some(&idx) = part_index.get(&p) {
                     if !states[idx].done {
                         tracing::debug!("[Query] partition {} reached EOF", p);
-                        if states[idx].search.is_some() {
+                        if staged_streaming && !states[idx].deferred.is_empty() {
+                            states[idx].eof_pending = true;
+                        } else if states[idx].search.is_some() {
                             finish_search_window!(idx);
                         } else {
                             mark_done!(idx);
@@ -3514,7 +3657,7 @@ fn run_message_query(
         }
     }
 
-    if !stopped {
+    if !streaming_unordered && !stopped {
         while let Some(top) = heap.pop() {
             sent += 1;
             if let Emit::Stop = emit(top.msg) {
@@ -3589,6 +3732,8 @@ struct StreamBatcher {
     tx: mpsc::Sender<StreamEvent>,
     cancel: CancellationToken,
     batch: Vec<Value>,
+    /// 首批 100 条后立即展示；首次 flush 后切换为 500 条批次。
+    first_batch: bool,
     /// 当前批的字节数估计（key+value）：大 value 查询时按条数攒批内存不可控
     batch_bytes: usize,
     sent: usize,
@@ -3609,7 +3754,12 @@ impl StreamBatcher {
             + msg.value.as_deref().map_or(0, str::len);
         self.batch.push(msg.to_json_value());
         self.sent += 1;
-        if self.batch.len() >= STREAM_BATCH_SIZE || self.batch_bytes >= STREAM_BATCH_BYTES {
+        let batch_size = if self.first_batch {
+            STREAM_INITIAL_BATCH_SIZE
+        } else {
+            STREAM_BATCH_SIZE
+        };
+        if self.batch.len() >= batch_size || self.batch_bytes >= STREAM_BATCH_BYTES {
             return self.flush();
         }
         Emit::Continue
@@ -3620,6 +3770,7 @@ impl StreamBatcher {
             return Emit::Continue;
         }
         let messages = std::mem::replace(&mut self.batch, Vec::with_capacity(STREAM_BATCH_SIZE));
+        self.first_batch = false;
         self.batch_bytes = 0;
         let data = serde_json::json!({
             "messages": messages,
@@ -3644,7 +3795,8 @@ impl StreamBatcher {
     }
 }
 
-/// 流式消息获取：单 consumer 全分区读取 + K 路归并 + 实时推送
+/// 流式消息获取：单 consumer 全分区读取，命中即输出；首批 100 条、后续 500 条/8MiB 推送。
+/// 列表顺序由前端排序；per-partition > 100 时按首轮 20、后续 100 的轮次读取。
 /// 返回实际发送的消息条数（由调用方写入 complete 事件的 actual_total）
 ///
 /// start 事件在引擎解析完分区后发送（带准确的分区数/total_target）：分区解析已合并进
@@ -3749,6 +3901,7 @@ async fn fetch_messages_streaming_sse(
         is_desc,
         truncate_value: Some(MAX_INLINE_VALUE_BYTES),
         on_partitions_resolved: Some(on_partitions_resolved),
+        streaming_unordered: true,
         search_options,
         progress_callback: Some(progress_callback),
     };
@@ -3758,7 +3911,8 @@ async fn fetch_messages_streaming_sse(
         let mut batcher = StreamBatcher {
             tx: sse_tx,
             cancel: cancel.clone(),
-            batch: Vec::with_capacity(STREAM_BATCH_SIZE),
+            batch: Vec::with_capacity(STREAM_INITIAL_BATCH_SIZE),
+            first_batch: true,
             batch_bytes: 0,
             sent: 0,
             total: total_shared,
@@ -3814,6 +3968,7 @@ async fn fetch_messages_with_temp_consumer(
         is_desc,
         truncate_value: None, // 导出/非流式保留完整内容
         on_partitions_resolved: None,
+        streaming_unordered: false,
         search_options: None,
         progress_callback: None,
     };
@@ -6629,7 +6784,85 @@ mod query_engine_tests {
         assert!(!t);
     }
 
-    // ---------- 归并堆排序 ----------
+    // ---------- 流式分区轮次与推送批次 ----------
+
+    #[test]
+    fn test_stream_partition_quota_is_20_then_100() {
+        assert_eq!(initial_stream_partition_quota(0), 0);
+        assert_eq!(initial_stream_partition_quota(20), 20);
+        assert_eq!(initial_stream_partition_quota(100), 100);
+        assert_eq!(initial_stream_partition_quota(101), 20);
+        assert_eq!(initial_stream_partition_quota(1000), 20);
+
+        let mut remaining = 250;
+        let mut quotas = vec![initial_stream_partition_quota(remaining)];
+        remaining -= quotas[0];
+        while remaining > 0 {
+            let quota = next_stream_partition_quota(remaining);
+            quotas.push(quota);
+            remaining -= quota;
+        }
+        assert_eq!(quotas, vec![20, 100, 100, 30]);
+    }
+
+    #[tokio::test]
+    async fn test_stream_batcher_flushes_100_first_then_500() {
+        fn emit(batcher: &mut StreamBatcher, offset: usize) {
+            assert!(matches!(
+                batcher.emit(crate::kafka::consumer::KafkaMessage {
+                    partition: (offset % 3) as i32,
+                    offset: offset as i64,
+                    ..Default::default()
+                }),
+                Emit::Continue
+            ));
+        }
+
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut batcher = StreamBatcher {
+            tx,
+            cancel: CancellationToken::new(),
+            batch: Vec::with_capacity(STREAM_INITIAL_BATCH_SIZE),
+            first_batch: true,
+            batch_bytes: 0,
+            sent: 0,
+            total: Arc::new(AtomicUsize::new(1000)),
+            schema: None,
+        };
+
+        for offset in 0..STREAM_INITIAL_BATCH_SIZE - 1 {
+            emit(&mut batcher, offset);
+        }
+        assert!(rx.try_recv().is_err());
+
+        emit(&mut batcher, STREAM_INITIAL_BATCH_SIZE - 1);
+        let event = rx.try_recv().expect("100th message must flush the first batch");
+        assert_eq!(event.event, "batch");
+        assert_eq!(event.data["messages"].as_array().map_or(0, Vec::len), 100);
+        assert_eq!(event.data["progress"], 100);
+
+        // 首批结束后，499 条不再触发推送，第 500 条才触发。
+        for offset in STREAM_INITIAL_BATCH_SIZE
+            ..STREAM_INITIAL_BATCH_SIZE + STREAM_BATCH_SIZE - 1
+        {
+            emit(&mut batcher, offset);
+        }
+        assert!(rx.try_recv().is_err());
+
+        emit(&mut batcher, STREAM_INITIAL_BATCH_SIZE + STREAM_BATCH_SIZE - 1);
+        let event = rx.try_recv().expect("500th subsequent message must flush");
+        assert_eq!(event.data["messages"].as_array().map_or(0, Vec::len), 500);
+        assert_eq!(event.data["progress"], 600);
+
+        emit(&mut batcher, STREAM_INITIAL_BATCH_SIZE + STREAM_BATCH_SIZE);
+        assert!(rx.try_recv().is_err());
+        batcher.flush();
+        let event = rx.try_recv().expect("final partial batch must flush");
+        assert_eq!(event.data["messages"].as_array().map_or(0, Vec::len), 1);
+        assert_eq!(event.data["progress"], 601);
+    }
+
+    // ---------- 归并堆排序（非流式/导出） ----------
 
     fn heap_entry(desc: bool, ts: Option<i64>, offset: i64) -> HeapEntry {
         HeapEntry {

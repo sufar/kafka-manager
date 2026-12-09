@@ -880,7 +880,8 @@ let currentRequestId = 0;
 let isAborted = false;  // 取消标志
 // 非响应式消息缓存，减少响应式更新频率
 let pendingMessages: Message[] = [];
-// 摊平合并阈值下限（与后端推送批次一致）
+// 与后端动态推送批次一致：首批 100 条，后续 500 条。
+const STREAM_INITIAL_BATCH_HINT = 100;
 const STREAM_BATCH_HINT = 500;
 // 本次查询是否已收到新数据（第一批新数据到达时才清空旧列表）
 let hasNewData = false;
@@ -1002,10 +1003,13 @@ function resetMessageState() {
 }
 
 // 第一批新数据到达时才清空旧列表（在此之前保留旧数据展示，避免查询期间界面空白）
-// force=false 时做摊平控制：pending 未达阈值不合并，避免 [...messages, ...pending] 全量拷贝退化为 O(n²)
+// 首批 100 条立即显示；后续按 500 条/现有消息 25% 摊平合并，减少大结果集的全量排序次数。
 function mergePendingMessages(force = true) {
   if (pendingMessages.length === 0) return;
-  if (!force && pendingMessages.length < Math.max(STREAM_BATCH_HINT, messages.value.length * 0.25)) {
+  const mergeThreshold = !hasNewData || messages.value.length === 0
+    ? STREAM_INITIAL_BATCH_HINT
+    : Math.max(STREAM_BATCH_HINT, messages.value.length * 0.25);
+  if (!force && pendingMessages.length < mergeThreshold) {
     return;
   }
   if (!hasNewData) {
@@ -1034,7 +1038,7 @@ function scheduleUpdate() {
     if (count > 0) {
       const before = messages.value.length;
       mergePendingMessages(false);
-      // 未达摊平阈值未合并时，不需要刷新虚拟滚动
+      // 未达批量合并阈值时，不需要刷新虚拟滚动
       if (messages.value.length === before && hasNewData) return;
       // 强制刷新虚拟滚动
       nextTick(() => {

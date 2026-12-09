@@ -37,7 +37,7 @@ MessageQueryTool.vue (查询按钮)
   → start_message_list_stream()              src/api.rs
   → fetch_messages_streaming_sse()           src/api.rs  (分区解析 + start 事件 + spawn_blocking)
   → run_message_query()                      src/api.rs  (单 consumer 引擎，blocking 线程)
-  → StreamBatcher::emit/flush                src/api.rs  (攒批 500 条 + try_send 背压)
+  → StreamBatcher::emit/flush                src/api.rs  (首批 100 / 后续 500 条 + try_send 背压)
 ```
 
 ## Tauri IPC 入口
@@ -82,11 +82,11 @@ let partitions_hint: Option<Vec<i32>> = body.get("partitions") /* ... */;
 | event | data 内容 | 说明 |
 |-------|-----------|------|
 | `start` | `{partitions, total_target, has_filter}` | 查询开始。`has_filter=true`（有搜索词或时间范围）时总数无法预估，前端进度按不确定模式展示 |
-| `batch` | `{messages[], progress, total}` | 每攒够 **500 条**发一批；结束时补发不足一批的剩余 |
+| `batch` | `{messages[], progress, total}` | 任意分区命中即入批；首批 **100 条**，后续 **500 条**（或 8MiB）发一批；结束时补发不足一批的剩余 |
 | `complete` | `{actual_total}` | 正常结束，带实际发送条数（过滤查询时远小于 total_target） |
 | `error` | `{error}` | 失败 |
 
-**desc 查询直接降序推送**（引擎用大顶堆），没有 `order` 事件，前端也不要再 reverse。
+**流式列表不在 Rust 排序**：命中消息直接输出，由前端按当前列规则排序。`max_messages > 100` 时采用分区轮次：首轮每分区最多 20 条，后续每轮最多 100 条，直到达到该分区剩余上限；轮次只约束继续读取，不阻塞消息入批。非流式/导出仍按 `sort` 归并输出。
 
 ## 核心实现：单 consumer 查询引擎
 
@@ -97,7 +97,7 @@ let partitions_hint: Option<Vec<i32>> = body.get("partitions") /* ... */;
 1. **单 consumer 手动 assign 所有分区**：整个查询只占 1 条 broker 连接（旧实现 N 分区 = N 个 consumer + N 条 TCP 连接）。`assign` 时直接带起始 offset，**不需要 seek**。
 2. **同步阻塞实现 + `spawn_blocking` 包裹**：`consumer.poll` / `fetch_watermarks` / `offsets_for_times` 都是阻塞调用，绝不能直接跑在 tokio worker 线程上（旧实现的 bug：分区数 > CPU 核数时饿死所有并发请求）。
 3. **`enable.partition.eof=true`**：PartitionEOF 是"分区已读完"的 broker 权威信号——搜索/时间范围无匹配的查询从 30s+ 饥饿等待降为秒级结束。85s 总时长 / 75s 首条消息 / 30s 饥饿仅作 EOF 未触发的兜底。
-4. **K 路归并**：分区内消息按 offset 顺序到达，堆顶只有在**所有活跃分区都有候选**时才弹出（`unrepresented` 计数），保证全局按 (timestamp, offset) 有序；desc 用大顶堆直接降序输出（与旧"升序 + 前端反转"序列完全一致，含 None 时间戳排最前）。
+4. **两种输出策略**：流式列表命中即 `emit`，不做 K 路归并，由前端排序；`max_messages > 100` 时按首轮 20、后续 100 的分区轮次 `pause/resume`，暂停前已预取的消息按原顺序缓存，实际处理时才推进搜索游标。非流式/导出仍用堆按 `(timestamp, offset)` 归并，`desc` 用大顶堆直接降序输出。
 5. **`offsets_for_times` 批量调用**：start_time / end_time 各一次 RPC 覆盖全部分区（`calculate_offsets_batch`，旧实现每分区各 2 次 RPC）。
 6. **背压与取消**：`StreamBatcher` 用 `try_send` 循环 + 取消检查（**禁止 `send().await`/`blocking_send`**——channel 满时取消信号无法唤醒，旧实现因此存在死锁/task 泄漏）。
 
@@ -108,11 +108,17 @@ let ranges = calculate_offsets_batch(&consumer, &topic, &partitions, ...)?;  // 
 // 空分区/空范围直接标记完成，不参与 assign
 consumer.assign(&tpl)?;
 loop {
-    if unrepresented == 0 { 弹出堆顶 emit; continue; }
-    if active_count == 0 { 排空堆; break; }
+    if streaming {
+        到达分区轮次额度 → pause；所有活跃分区完成本轮 → resume 下一轮
+        优先处理暂停期间预取的消息，再 poll
+        范围/时间/搜索过滤 → 命中即 emit（不等其他分区）
+    } else if unrepresented == 0 {
+        弹出堆顶 emit  // 非流式/导出保持归并顺序
+    }
+    检查扫描预算与超时
     match consumer.poll(200ms) {
-        Some(Ok(msg))  => { 范围/时间/搜索过滤 → 入堆；达 max_messages → 分区完成 }
-        Some(Err(PartitionEOF(p))) => { 分区完成 }
+        Some(Ok(msg))  => { 流式直接处理/暂停时缓存；非流式入堆；达 max_messages → 分区完成 }
+        Some(Err(PartitionEOF(p))) => { 预取缓存处理后完成分区 }
         Some(Err(e))   => { 连续 50 次 → 返回错误 }
         None           => {}
     }
@@ -162,7 +168,7 @@ async getMessage(clusterId, topic, partition, offset): Promise<MessageRecord>
 
 流式客户端细节：`invoke` 的 Promise 在后端事件流结束时 resolve；若流结束但未收到 `complete`/`error` 终态事件，按已收到消息数补发 `onComplete`；`abort()` 调 `cancel_message_list`。
 
-`MessageQueryTool.vue` 渲染优化：消息先入非响应式 `pendingMessages`，定时器批量合并；**摊平合并**——pending 未达 `max(500, 现有条数 × 25%)` 不合并（避免 `[...messages, ...pending]` 全量拷贝退化为 O(n²)），`onComplete` 时强制合并。
+`MessageQueryTool.vue` 渲染优化：消息先入非响应式 `pendingMessages`，定时器批量合并；首批 **100 条**立即合并并排序，后续按 `max(500, 现有条数 × 25%)` 摊平合并，减少大结果集的全量排序次数；`onComplete` 时强制合并不足一批的剩余消息。
 
 ## 类型定义
 
@@ -201,9 +207,9 @@ export interface MessageRecord {
 6. **分区完成优先用 PartitionEOF**（`enable.partition.eof=true` 已配置），不要回退到"空轮询计数"判断；85s/75s/30s 超时仅作兜底。
 7. **超时一致性**：引擎总上限 85s < 前端流式超时 90s < Tauri 兜底 120s（后端先收尾发 complete，而不是被前端杀掉）；首条消息窗口 75s 必须 > socket.timeout.ms 60s。
 8. **`max_messages` 是每分区语义**（产品决定），`total_target = max_messages × 分区数`；有搜索/时间过滤时实际条数远小于此，以 `complete.actual_total` 为准。
-9. **desc 查询引擎直接降序输出**，不要在前端或引擎外再 reverse。
+9. **排序职责**：流式列表不在 Rust 归并，由前端排序；非流式/导出的 `desc` 查询仍由引擎直接降序输出，不要再 reverse。
 10. **日志标识**：`[Query]`（引擎/非流式）、`[Stream]`（流式调度）。
-11. **单元测试**：`api::query_engine_tests` 覆盖搜索匹配、payload 截断（含 UTF-8 边界）、堆升降序及"desc ≡ reverse(asc)"一致性，改动这些逻辑必须先跑测试。
+11. **单元测试**：`api::query_engine_tests` 覆盖搜索匹配、payload 截断（含 UTF-8 边界）、流式 20→100 配额、首批 100/后续 500 推送批次及非流式堆升降序，改动这些逻辑必须先跑测试。
 
 ## 版本历史
 
