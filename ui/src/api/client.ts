@@ -555,7 +555,6 @@ class ApiClient {
     const requestId = `msg-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     let aborted = false;
     let terminalReceived = false; // 收到 complete / error 终态事件
-    let totalMessagesReceived = 0;
 
     const body = {
       cluster_id: clusterId,
@@ -574,7 +573,6 @@ class ApiClient {
           callbacks?.onStart?.(parsed);
           break;
         case 'batch':
-          totalMessagesReceived += parsed.messages?.length || 0;
           callbacks?.onBatch?.(parsed.messages, parsed.progress, parsed.total);
           break;
         case 'progress':
@@ -595,14 +593,11 @@ class ApiClient {
       }
     };
 
-    // invoke 的 Promise 在后端事件流结束时 resolve（命令内部等待转发循环结束）
+    // invoke resolve 仅表示 Rust 转发循环结束，不代表 Channel 回调已全部执行。
+    // 大批次通过异步 IPC fetch 返回，尾批和 complete 可能仍在队列中；这里绝不能补发
+    // 不含 search/browse 游标的 complete，否则分页会误判失败，并丢弃尚未送达的尾批。
+    // 终态只认 Channel 的 complete/error；异常无终态由调用方每页 90 秒超时兜底。
     invoke<void>('message_list_stream', { requestId, params: body, channel })
-      .then(() => {
-        // 流结束但未收到终态事件（异常情况），按已收到的消息数补发 complete
-        if (!aborted && !terminalReceived) {
-          callbacks?.onComplete?.({ actual_total: totalMessagesReceived });
-        }
-      })
       .catch((e) => {
         if (!aborted && !terminalReceived) {
           const message = typeof e === 'string' ? e : (e as { message?: string })?.message || 'Stream error';

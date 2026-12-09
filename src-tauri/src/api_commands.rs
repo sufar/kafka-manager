@@ -77,9 +77,9 @@ pub async fn message_list_stream(
     });
 
     // 转发：mpsc -> Tauri Channel。
-    // 等待转发循环结束后再返回，前端 invoke 的 Promise 才会在事件流结束时 resolve
-    // （否则 invoke 几毫秒内提前 resolve，前端兜底逻辑会补发一个 0 条的 complete，
-    //   导致界面先闪现"没数据"再渲染真实数据）
+    // 等待转发循环结束后再返回，保证调用方无需提前处理查询资源生命周期。
+    // 注意：invoke resolve 仍可能先于大 payload 的 Channel 异步 fetch 回调，
+    // 因此前端只能以 Channel 的 complete/error 为终态，不能在 invoke resolve 时补发 complete。
     while let Some(evt) = rx.recv().await {
         if channel.send(evt).is_err() {
             // 前端已断开（窗口关闭等），停止查询

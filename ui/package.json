@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
+    "test": "node --test tests/*.test.mjs",
     "preview": "vite preview",
     "tauri": "cd .. && cargo tauri",
     "tauri:dev": "cd .. && cargo tauri dev",
@@ -25,6 +26,7 @@
     "@vitejs/plugin-vue": "^6.0.2",
     "@vue/tsconfig": "^0.8.1",
     "daisyui": "^5.5.19",
+    "esbuild": "^0.27.3",
     "pinia": "^3.0.4",
     "tailwindcss": "^4.2.1",
     "typescript": "~5.9.3",

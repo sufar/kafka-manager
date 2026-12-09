@@ -47,7 +47,8 @@ MessageQueryTool.vue (查询按钮)
 - **`api_request(method, params)`**：等价于旧 `POST /api` + `X-API-Method`，转发到 `api::dispatch_request`。
 - **`message_list_stream(request_id, params, channel)`**：
   - 为本次查询创建 `CancellationToken`，按 `request_id` 存入 `StreamRegistry`
-  - **命令体内直接执行转发循环**（mpsc → Channel），事件流结束后命令才返回——前端 `invoke` 的 Promise 在流结束时 resolve。若 spawn 转发任务后立即返回，invoke 会提前 resolve，前端兜底逻辑补发 0 条 complete，导致界面先闪现"没数据"再渲染真实数据（2026-07-30 修复）
+  - **命令体内直接执行转发循环**（mpsc → Channel），事件流结束后命令才返回——前端 `invoke` 的 Promise 在流结束时 resolve。若 spawn 转发任务后立即返回，invoke 会提前 resolve，调用方无法正确管理查询资源生命周期（2026-07-30 修复）
+  - **invoke resolve 不是查询终态**：大 payload 的 Channel 数据通过异步 IPC fetch 返回，尾批与 `complete` 回调可能晚于 invoke resolve。前端只能以 Channel 的 `complete/error` 为终态，禁止在 invoke resolve 时补发无 `search/browse` 游标的 `complete`；异常无终态由每页 90s 超时兜底。
   - `channel.send` 失败（窗口关闭等）自动取消查询
   - **120s 超时保护**（仅作单次请求/浏览页卡死兜底；引擎每页 85s，前端每页 90s，多页会话无总时限）
 - **`cancel_message_list(request_id)`**：前端点取消/abort 时触发 `token.cancel()`。
