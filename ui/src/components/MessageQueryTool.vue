@@ -1715,7 +1715,8 @@ async function startNewBrowse() {
     retentionTruncated: false,
   };
   browseSession.value = session;
-  await executeBrowse(session);
+  // ref 读取返回 Reactive Proxy；必须传入实际存储的对象，分页循环的会话身份判断才成立。
+  await executeBrowse(browseSession.value!);
 }
 
 function buildBrowseParams(session: BrowseSession): Record<string, unknown> {
