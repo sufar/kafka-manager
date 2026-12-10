@@ -1320,7 +1320,7 @@ async function executeBrowse(session: BrowseSession) {
         session.status = 'complete';
         break;
       }
-      // 首屏先完成一次 Vue 渲染，再启动 100 条/分区的后台页。
+      // 首屏先完成一次 Vue 渲染，再启动单 Consumer 剩余范围读取或分段并发查询。
       await nextTick();
     }
     if (runId === browseRunId && session.status === 'running' && browseSession.value === session) {

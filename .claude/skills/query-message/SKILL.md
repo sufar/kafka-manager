@@ -88,7 +88,7 @@ let partitions_hint: Option<Vec<i32>> = body.get("partitions") /* ... */;
 | `complete` | `{actual_total, search, browse}` | 正常结束；浏览只有 `browse.page_complete=true` 才能提交 `next_cursor` 并进入下一页 |
 | `error` | `{error}` | 失败 |
 
-**流式列表不在 Rust 排序**：命中消息直接输出，由前端按当前列规则排序。普通浏览首屏固定每分区 20 条，后续每页每分区最多 500 条；`browse_cursor` 固定 low/high watermark、每分区 `next_offset/remaining/done` 和会话总上限。compact/时间过滤导致窗口消息不足时，在同一页内继续规划窗口并 `seek`，直到凑足实际消息额度或到固定边界。每页独立 consumer + 手动 `assign`，页内仍按 100/500 流式推送，**禁止分区轮次 `pause/resume`**。非流式/导出仍按 `sort` 归并输出。
+**流式列表不在 Rust 排序**：命中消息直接输出，由前端按当前列规则排序。普通浏览首屏固定每分区 20 条；首屏后一次规划每分区全部剩余范围，`max_messages<=200` 使用一个 Consumer 读取所有分区，`>200` 切成最多 10 个 inclusive offset 段并行读取。`browse_cursor` 固定 low/high watermark、每分区 `next_offset/remaining/done` 和会话总上限。每个 Consumer 只在初始 `assign` 定位一次并读到当前段 end/EOF，**禁止在 Consumer 内按固定批次重复 seek**；compact/时间过滤导致消息不足时，由下一请求按游标继续。页内仍按 100/500 流式推送，禁止分区轮次 `pause/resume`。非流式/导出仍按 `sort` 归并输出。
 
 ## 核心实现：单 consumer 查询引擎
 
@@ -208,10 +208,10 @@ export interface MessageRecord {
 5. **控制面调用必须带重试**：`fetch_metadata` / `fetch_watermarks` 用 `fetch_topic_partitions` / `fetch_watermarks_with_retry`，禁止单次超时后静默降级（会丢数据）。
 6. **分区完成优先用 PartitionEOF**（`enable.partition.eof=true` 已配置），不要回退到"空轮询计数"判断；85s/75s/30s 超时仅作兜底。
 7. **超时一致性**：每个请求/浏览页分别应用引擎 85s < 前端 90s < Tauri 兜底 120s（后端先收尾发 complete，而不是被前端杀掉）；多页会话不设置 90s 总上限；首条消息窗口 75s 必须 > socket.timeout.ms 60s。
-8. **`max_messages` 是每分区会话总上限**：普通浏览首页页大小为 `min(20, max_messages)`，后续为 `min(500, remaining)`；`total_target` 是当前页上限而非整个 Topic 总数。
+8. **`max_messages` 是每分区会话总上限**：普通浏览首页页大小为 `min(20, max_messages)`；首屏后一次规划 `remaining`，`<=200` 单 Consumer、`>200` 最多 10 个 Consumer 分段并发。每个 Consumer 只定位一次，不得恢复固定 100/500 的结果分页或 Consumer 内重复 seek；`total_target` 是当前页上限而非整个 Topic 总数。
 9. **排序职责**：流式列表不在 Rust 归并，由前端排序；非流式/导出的 `desc` 查询仍由引擎直接降序输出，不要再 reverse。
 10. **日志标识**：`[Query]`（引擎/非流式）、`[Stream]`（流式调度）。
-11. **单元测试**：`api::query_engine_tests` 覆盖搜索匹配、payload 截断（含 UTF-8 边界）、普通浏览 20→500 inclusive offset 分页/固定 high/retention/剩余额度/compact 跨窗口/显式 offset 正向读取、首批 100/后续 500 推送批次及非流式堆升降序，改动这些逻辑必须先跑测试。
+11. **单元测试**：`api::query_engine_tests` 覆盖搜索匹配、payload 截断（含 UTF-8 边界）、普通浏览首屏 20、200/201 并发阈值、inclusive offset 分段、固定 high/retention/剩余额度、compact 不重复 seek、显式 offset 正向读取、并发发送无丢失、首批 100/后续 500 推送批次及非流式堆升降序，改动这些逻辑必须先跑测试。
 
 ## 版本历史
 
