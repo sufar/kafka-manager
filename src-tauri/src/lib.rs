@@ -85,6 +85,34 @@ impl Default for DownloadState {
     }
 }
 
+/// 自动下载活动状态守卫：无论正常完成、网络失败还是提前返回，都释放下载标记。
+/// 否则设置页会持续显示下载中，后续每小时任务也会误以为已有下载而跳过。
+struct AutoDownloadStateGuard {
+    state: Arc<Mutex<DownloadState>>,
+}
+
+impl AutoDownloadStateGuard {
+    fn try_acquire(state: Arc<Mutex<DownloadState>>) -> Option<Self> {
+        let mut guard = state.lock().ok()?;
+        if guard.is_downloading {
+            return None;
+        }
+        guard.cancel_requested.store(false, std::sync::atomic::Ordering::Relaxed);
+        guard.is_downloading = true;
+        drop(guard);
+        Some(Self { state })
+    }
+}
+
+impl Drop for AutoDownloadStateGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cancel_requested.store(false, std::sync::atomic::Ordering::Relaxed);
+            guard.is_downloading = false;
+        }
+    }
+}
+
 /// 简单的日志函数，通过 tracing 写入日志文件
 fn log(msg: &str) {
     eprintln!("[KAFKA-MANAGER] {}", msg);
@@ -635,27 +663,20 @@ async fn auto_download_update(app: &tauri::AppHandle) {
 
     log(&format!("Auto-download: update available v{}, starting download", update_result.version));
 
-    // 原子地检查并设置下载状态，防止与手动下载并发
-    let can_download = if let Some(state) = app.try_state::<Arc<Mutex<DownloadState>>>() {
-        if let Ok(mut guard) = state.lock() {
-            if guard.is_downloading {
-                log("Auto-download: already downloading, skipping");
-                false
-            } else {
-                guard.cancel_requested.store(false, std::sync::atomic::Ordering::Relaxed);
-                guard.is_downloading = true;
-                true
-            }
-        } else {
-            true // 锁获取失败，继续下载
+    let download_state = match app.try_state::<Arc<Mutex<DownloadState>>>() {
+        Some(state) => state.inner().clone(),
+        None => {
+            log("Auto-download: DownloadState not managed");
+            return;
         }
-    } else {
-        true // 状态不存在，继续下载
     };
-
-    if !can_download {
-        return;
-    }
+    let _download_guard = match AutoDownloadStateGuard::try_acquire(download_state.clone()) {
+        Some(guard) => guard,
+        None => {
+            log("Auto-download: already downloading or state unavailable, skipping");
+            return;
+        }
+    };
 
     // 获取缓存目录
     let cache_dir = dirs::cache_dir()
@@ -790,11 +811,6 @@ async fn auto_download_update(app: &tauri::AppHandle) {
     if let Ok(meta) = std::fs::metadata(&download_path) {
         if meta.len() == total_size && total_size > 0 {
             log(&format!("Auto-download: file already downloaded ({} bytes), skipping", meta.len()));
-            if let Some(state) = app.try_state::<Arc<Mutex<DownloadState>>>() {
-                if let Ok(mut guard) = state.lock() {
-                    guard.is_downloading = false;
-                }
-            }
             return;
         }
     }
@@ -820,19 +836,6 @@ async fn auto_download_update(app: &tauri::AppHandle) {
         Ok(c) => c,
         Err(e) => {
             log(&format!("Auto-download: failed to create download client: {}", e));
-            if let Some(state) = app.try_state::<Arc<Mutex<DownloadState>>>() {
-                if let Ok(mut guard) = state.lock() {
-                    guard.is_downloading = false;
-                }
-            }
-            return;
-        }
-    };
-
-    let download_state = match app.try_state::<Arc<Mutex<DownloadState>>>() {
-        Some(s) => s.inner().clone(),
-        None => {
-            log("Auto-download: DownloadState not managed");
             return;
         }
     };
@@ -846,7 +849,6 @@ async fn auto_download_update(app: &tauri::AppHandle) {
     ).await {
         Ok(skipped) => {
             if let Ok(mut guard) = download_state.lock() {
-                guard.is_downloading = false;
                 // 确保下载完成时 downloaded == total，让前端能正确识别完成状态
                 guard.downloaded = guard.total;
             }
@@ -858,9 +860,6 @@ async fn auto_download_update(app: &tauri::AppHandle) {
         }
         Err(e) => {
             log(&format!("Auto-download: download failed: {}", e));
-            if let Ok(mut guard) = download_state.lock() {
-                guard.is_downloading = false;
-            }
         }
     }
 }
@@ -1293,18 +1292,23 @@ fn open_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
-/// 分享当前版本：缓存中存在安装包则复制到下载目录，否则返回空字符串
+/// 分享当前版本：免安装版复制当前运行程序，安装版复制缓存安装包；找不到时返回空字符串
 #[tauri::command]
 fn share_current_version(app: tauri::AppHandle) -> Result<String, String> {
     let version = env!("CARGO_PKG_VERSION");
     let downloads_dir = dirs::download_dir()
         .unwrap_or_else(|| dirs::home_dir().map(|d| d.join("Downloads")).unwrap_or_default());
 
-    // 1. 搜索手动下载缓存目录
+    // 免安装版直接分享当前运行的程序，避免误用缓存中的安装包或更新包。
+    // 安装版保持原逻辑，优先搜索手动下载缓存目录。
     let cache_dir = dirs::cache_dir()
         .map(|d| d.join("kafka-manager"))
         .unwrap_or_else(|| std::env::temp_dir().join("kafka-manager-cache"));
-    let mut result: Option<String> = search_and_copy_installer(&cache_dir, &downloads_dir, version)?;
+    let mut result: Option<String> = if is_portable_mode() {
+        Some(copy_current_executable(&downloads_dir, version)?)
+    } else {
+        search_and_copy_installer(&cache_dir, &downloads_dir, version)?
+    };
 
     // 2. 搜索 Tauri updater 下载目录
     if result.is_none() {
@@ -1351,6 +1355,41 @@ fn share_current_version(app: tauri::AppHandle) -> Result<String, String> {
 
     // 没有找到缓存，返回 GitHub releases URL
     Ok(String::new())
+}
+
+/// 将当前运行的程序添加版本号后复制到下载目录。
+fn copy_current_executable(downloads_dir: &std::path::Path, version: &str) -> Result<String, String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("无法获取当前运行程序路径：{}", e))?;
+    copy_with_version(&current_exe, downloads_dir, version)
+}
+
+fn copy_with_version(
+    source: &std::path::Path,
+    downloads_dir: &std::path::Path,
+    version: &str,
+) -> Result<String, String> {
+    let file_stem = source.file_stem()
+        .ok_or_else(|| "无法获取当前运行程序文件名".to_string())?;
+    let mut versioned_name = file_stem.to_os_string();
+    versioned_name.push(format!("-v{}", version));
+    if let Some(extension) = source.extension() {
+        versioned_name.push(".");
+        versioned_name.push(extension);
+    }
+
+    if downloads_dir.as_os_str().is_empty() {
+        return Err("无法获取下载目录".to_string());
+    }
+    std::fs::create_dir_all(downloads_dir)
+        .map_err(|e| format!("创建下载目录失败：{}", e))?;
+    let destination = downloads_dir.join(&versioned_name);
+    std::fs::copy(source, &destination)
+        .map_err(|e| format!("复制当前运行程序到下载目录失败：{}", e))?;
+
+    let name = versioned_name.to_string_lossy().into_owned();
+    log(&format!("Share: copied current executable as {} to downloads", name));
+    Ok(name)
 }
 
 /// 将文件的修改时间更新为当前时间
@@ -2798,5 +2837,50 @@ mod tests {
         // 空字符串应该返回 false（无更新）
         assert_eq!(compare_versions("", "1.0.20"), false);
         assert_eq!(compare_versions("", "0.0.1"), false);
+    }
+
+    #[test]
+    fn portable_share_copies_executable_with_versioned_name() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let test_dir = std::env::temp_dir().join(format!(
+            "kafka-manager-portable-share-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        let downloads_dir = test_dir.join("Downloads");
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let source = test_dir.join("Kafka Manager.exe");
+        std::fs::write(&source, b"portable executable").unwrap();
+
+        let name = super::copy_with_version(&source, &downloads_dir, "1.1.77").unwrap();
+
+        assert_eq!(name, "Kafka Manager-v1.1.77.exe");
+        assert_eq!(
+            std::fs::read(downloads_dir.join(name)).unwrap(),
+            b"portable executable"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"portable executable");
+        std::fs::remove_dir_all(test_dir).unwrap();
+    }
+
+    #[test]
+    fn auto_download_failure_releases_state_for_next_attempt() {
+        use super::{AutoDownloadStateGuard, DownloadState};
+        use std::sync::{Arc, Mutex};
+
+        let state = Arc::new(Mutex::new(DownloadState::default()));
+        {
+            // 模拟自动下载已经设置状态后，网络错误触发提前返回并 Drop 守卫。
+            let _guard = AutoDownloadStateGuard::try_acquire(state.clone())
+                .expect("first auto-download should acquire the state");
+            assert!(state.lock().unwrap().is_downloading);
+        }
+
+        assert!(!state.lock().unwrap().is_downloading);
+        let next_attempt = AutoDownloadStateGuard::try_acquire(state.clone());
+        assert!(next_attempt.is_some(), "next hourly attempt must not be skipped");
     }
 }
