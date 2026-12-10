@@ -662,12 +662,18 @@ const partitionSort = ref<'asc' | 'desc' | null>(null);
 const searchKeyword = ref('');
 const searchIn = ref<'all' | 'key' | 'value'>('all');
 
-// 排序后的消息数组 - 维护单一引用避免重复创建副本
+// 展示消息数组。普通浏览流式期间按到达顺序显示，结束后才按当前规则统一排序。
 const sortedMessages = shallowRef<Message[]>([]);
+// 非响应式内部开关：避免流式批次触发重复全量排序；结束时显式重算一次。
+let deferBrowseSorting = false;
 
 // 重新计算关键词过滤和排序结果
 function recomputeSortedMessages() {
   const src = filterMessagesByKeyword(messages.value, searchKeyword.value, searchIn.value);
+  if (deferBrowseSorting) {
+    sortedMessages.value = src;
+    return;
+  }
   // 如果没有任何排序，直接返回原始数据
   if (!timestampSort.value && !keySort.value && !offsetSort.value && !partitionSort.value) {
     sortedMessages.value = src;
@@ -1297,6 +1303,7 @@ async function executeBrowse(session: BrowseSession) {
   loading.value = true;
   error.value = '';
   isAborted = false;
+  deferBrowseSorting = true;
 
   try {
     // 同一时刻只有一个后台分页任务；每页成功后才推进到下一页。
@@ -1320,7 +1327,7 @@ async function executeBrowse(session: BrowseSession) {
         session.status = 'complete';
         break;
       }
-      // 首屏先完成一次 Vue 渲染，再启动单 Consumer 剩余范围读取或分段并发查询。
+      // 首屏先完成一次 Vue 渲染，再启动单 Consumer 剩余范围读取或分区级并发查询。
       await nextTick();
     }
     if (runId === browseRunId && session.status === 'running' && browseSession.value === session) {
@@ -1328,6 +1335,9 @@ async function executeBrowse(session: BrowseSession) {
     }
   } finally {
     if (runId === browseRunId) {
+      // complete/失败收尾后只按最新规则排序一次；流式期间保持到达顺序。
+      deferBrowseSorting = false;
+      recomputeSortedMessages();
       loading.value = false;
       streamingProgress.value.isStreaming = false;
       currentAbortController = null;
@@ -1354,6 +1364,7 @@ function stopQuery() {
   if (browseSession.value?.status === 'running') {
     browseSession.value.status = 'stopped';
   }
+  deferBrowseSorting = false;
   // 取消 SSE 请求
   if (currentAbortController) {
     currentAbortController.abort();
@@ -1380,6 +1391,8 @@ function stopQuery() {
   } else {
     pendingMessages = [];
   }
+  // 手动停止也形成最终展示结果，不能一直停留在未排序的流式状态。
+  recomputeSortedMessages();
   currentBrowseProgress.value = EMPTY_SEARCH_PROGRESS();
   // 解锁等待 complete 的 Promise；abort 后后端不会再发送终态事件。
   cancelActiveBrowsePage?.();

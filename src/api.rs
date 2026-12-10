@@ -2310,8 +2310,8 @@ async fn handle_message_list(state: AppState, body: Value) -> Result<Value> {
 // 消息查询引擎（流式 / 非流式 / 单条获取共用）
 //
 // 设计要点：
-// 1. 默认单 consumer 手动 assign 所有分区；大批量浏览首屏后按 inclusive offset
-//    分段，最多 10 个 consumer 并行（每个 consumer 仍 assign 所有分区的对应段）
+// 1. 默认单 consumer 手动 assign 所有分区；大批量浏览首屏后按分区分配，
+//    最多 10 个 consumer 并行。同一分区只属于一个 consumer，避免预取重叠
 // 2. enable.partition.eof=true：以 broker 的 PartitionEOF 作为分区读完的权威信号，
 //    搜索/时间范围无匹配时秒级结束（原实现要靠 30s+ 饥饿等待兜底）
 // 3. 输出策略：流式列表由前端排序，命中即输出；普通浏览按 Offset 游标分页。
@@ -2330,12 +2330,11 @@ const STREAM_BATCH_SIZE: usize = 500;
 /// 流式推送每批字节数上限：大 value 查询时按条数攒批内存不可控。
 const STREAM_BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// 普通浏览：首屏每分区 20 条；首屏后一次规划各分区全部剩余范围。
-/// <=200 使用一个 consumer 读取所有分区，>200 才把剩余范围切成多个 shard。
+/// 续页存在多个有效分区时按分区并行，不设置每分区消息数阈值。
 /// 页内仍按 100/500 流式推送。
 const BROWSE_FIRST_PAGE_SIZE: usize = 20;
-/// 每分区总上限超过 200 时，首屏后将剩余范围切成最多 10 个 inclusive offset 段，
-/// 由多个 consumer 各读一段；不超过 200 时始终由单 consumer 一次读取剩余范围。
-const BROWSE_PARALLEL_THRESHOLD: usize = 200;
+/// 首屏后最多使用 10 个 consumer 读取互斥的分区集合。
+/// 同一分区绝不切给多个 consumer；单分区或只有一个有效分区时始终使用单 consumer。
 const BROWSE_PARALLEL_CONSUMERS: usize = 10;
 const BROWSE_CURSOR_VERSION: u8 = 1;
 /// 查询总时长上限：留 5s 余量，确保在前端 90s 超时前完成收尾
@@ -2402,7 +2401,7 @@ fn browse_scan_newest(fetch_mode: &str, specific_offset: Option<i64>) -> bool {
 
 #[derive(Clone, Debug)]
 struct BrowseOptions {
-    /// 首页固定 20；首屏后统一为全部会话剩余额度，是否分段只由 200 阈值决定。
+    /// 首页固定 20；首屏后统一为全部会话剩余额度，续页允许多分区并发。
     page_size: usize,
     cursor: Option<MessageBrowseCursor>,
 }
@@ -2422,7 +2421,7 @@ impl BrowseOptions {
             .as_ref()
             .is_some_and(|cursor| cursor.completed_pages > 0);
         let page_size = if continuation {
-            // 所有续页都一次覆盖各分区 remaining；>200 时才在 watermark 规划后分段。
+            // 所有续页都一次覆盖各分区 remaining，并在 watermark 规划后按有效分区并发。
             max_messages
         } else {
             // 无论是否启用大批量并发，首屏和首屏重试始终为 20。
@@ -2431,12 +2430,10 @@ impl BrowseOptions {
         Ok(Some(Self { page_size, cursor }))
     }
 
-    fn use_parallel_consumers(&self, max_messages: usize) -> bool {
-        max_messages > BROWSE_PARALLEL_THRESHOLD
-            && self
-                .cursor
-                .as_ref()
-                .is_some_and(|cursor| cursor.completed_pages > 0)
+    fn use_parallel_consumers(&self) -> bool {
+        self.cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.completed_pages > 0)
     }
 
     fn total_target(&self, session_max_messages: usize, partition_count: usize) -> usize {
@@ -2518,7 +2515,7 @@ struct MessageBrowseCursor {
     end_time: Option<i64>,
     specific_offset: Option<i64>,
     max_messages: usize,
-    /// 已完成页数：0 表示首屏重试仍为 20；>=1 一次读取剩余范围，>200 时才并发分段。
+    /// 已完成页数：0 表示首屏重试仍为 20；>=1 一次读取剩余范围并允许多分区并发。
     completed_pages: u32,
     /// 显式 offset 查询固定为正向扫描，不受展示用 newest 排序影响。
     scan_newest: bool,
@@ -3319,157 +3316,96 @@ enum Emit {
     Stop,
 }
 
-/// 将一个 inclusive offset 范围按消费方向切成连续的最多 `max_segments` 段。
-/// 使用 i128 计算长度和边界，避免 high=i64::MAX 时 end+1、end-start+1 溢出。
-/// 每段仍为 start <= end；newest 只决定段的分配顺序，Kafka 在段内始终向前读。
-fn split_browse_offset_range(
-    start: i64,
-    end: i64,
-    max_segments: usize,
-    scan_newest: bool,
-) -> Vec<(i64, i64)> {
-    if start > end || max_segments == 0 {
-        return Vec::new();
-    }
-
-    let length = i128::from(end) - i128::from(start) + 1;
-    let count = length.min(max_segments as i128);
-    let base = length / count;
-    let remainder = length % count;
-    let segment_size = |index: i128| base + i128::from(index < remainder);
-    let segment_count = usize::try_from(count).expect("segment count must fit usize");
-    let to_i64 = |offset: i128| {
-        i64::try_from(offset).expect("split boundaries must stay inside the source i64 range")
-    };
-    let mut segments = Vec::with_capacity(segment_count);
-
-    if scan_newest {
-        let mut segment_end = i128::from(end);
-        for index in 0..count {
-            let segment_start = segment_end - segment_size(index) + 1;
-            segments.push((to_i64(segment_start), to_i64(segment_end)));
-            segment_end = segment_start - 1;
-        }
-    } else {
-        let mut segment_start = i128::from(start);
-        for index in 0..count {
-            let segment_end = segment_start + segment_size(index) - 1;
-            segments.push((to_i64(segment_start), to_i64(segment_end)));
-            segment_start = segment_end + 1;
-        }
-    }
-    segments
-}
-
 #[derive(Clone)]
-struct BrowseShardPlan {
-    shard_index: usize,
+struct BrowseWorkerPlan {
+    worker_index: usize,
+    partitions: Vec<i32>,
     ranges: HashMap<i32, TimeRangeInfo>,
     browse_partitions: HashMap<i32, PartitionBrowseCursor>,
 }
 
-/// 预先规划所有 consumer 的读取段。只有至少一个分区在该 shard 有范围时才生成计划，
-/// 因此空分区或显式 offset 已越过 high watermark 时不会创建空 consumer。
-fn plan_browse_shards(
+/// 按分区规划并发 worker：一个分区只会分配给一个 consumer，保留完整的 inclusive 范围。
+/// 不在同一分区内切 offset 段，避免多个 librdkafka 实例从不同起点向后预取相同消息。
+/// 按 offset 宽度贪心均衡，减少大分区全部落到同一个 worker 造成的长尾。
+fn plan_browse_workers(
     partitions: &[i32],
     ranges: &HashMap<i32, TimeRangeInfo>,
     browse_partitions: &HashMap<i32, PartitionBrowseCursor>,
-    scan_newest: bool,
     max_consumers: usize,
-) -> Vec<BrowseShardPlan> {
-    let segments: HashMap<i32, Vec<(i64, i64)>> = partitions
+) -> Vec<BrowseWorkerPlan> {
+    if max_consumers == 0 {
+        return Vec::new();
+    }
+
+    let mut active: Vec<(i32, i128)> = partitions
         .iter()
-        .map(|partition| {
+        .filter_map(|partition| {
             let state = &browse_partitions[partition];
             let range = &ranges[partition];
-            let ranges = if state.remaining == 0 || state.position.done {
-                Vec::new()
-            } else {
-                split_browse_offset_range(
-                    range.start_offset,
-                    range.end_offset,
-                    max_consumers,
-                    scan_newest,
-                )
-            };
-            (*partition, ranges)
+            if state.remaining == 0
+                || state.position.done
+                || range.start_offset > range.end_offset
+            {
+                return None;
+            }
+            let width =
+                i128::from(range.end_offset) - i128::from(range.start_offset) + 1;
+            Some((*partition, width))
         })
         .collect();
+    // 大范围先分配；offset 相同时按分区号保证结果确定。
+    active.sort_unstable_by(|(partition_a, width_a), (partition_b, width_b)| {
+        width_b
+            .cmp(width_a)
+            .then_with(|| partition_a.cmp(partition_b))
+    });
 
-    let mut plans = Vec::with_capacity(max_consumers);
-    for shard_index in 0..max_consumers {
-        let mut shard_ranges = HashMap::with_capacity(partitions.len());
-        let mut shard_partitions = HashMap::with_capacity(partitions.len());
-        let mut active = false;
-
-        for partition in partitions {
-            let source = &browse_partitions[partition];
-            let source_range = &ranges[partition];
-            let segment = segments[partition].get(shard_index).copied();
-            let mut position = if let Some((start, end)) = segment {
-                active = true;
-                let mut position = PartitionSearchCursor::new(start, end, scan_newest);
-                // 一个 consumer 的初始窗口就是整个分段，禁止再按 100 条切页。
-                position.window_start = Some(start);
-                position.window_end = Some(end);
-                position.next_offset = start;
-                position
-            } else {
-                PartitionSearchCursor::new(
-                    source_range.low_watermark,
-                    source_range.low_watermark.saturating_sub(1),
-                    scan_newest,
-                )
-            };
-            position.retention_truncated = source.position.retention_truncated;
-            if segment.is_none() {
-                // saturating_sub 在 i64::MIN 仍等于自身，显式保证空范围已完成。
-                position.done = true;
-            }
-            let (start_offset, end_offset) = segment.unwrap_or((
-                source_range.low_watermark,
-                source_range.low_watermark.saturating_sub(1),
-            ));
-            shard_ranges.insert(
-                *partition,
-                TimeRangeInfo {
-                    start_offset,
-                    end_offset,
-                    low_watermark: source_range.low_watermark,
-                    high_watermark: source_range.high_watermark,
-                },
-            );
-            shard_partitions.insert(
-                *partition,
-                PartitionBrowseCursor {
-                    low_watermark: source.low_watermark,
-                    high_watermark: source.high_watermark,
-                    position,
-                    // 每个 shard 都有独立的 inclusive 范围；总和不会超过源 remaining。
-                    remaining: source.remaining,
-                },
-            );
-        }
-
-        if active {
-            plans.push(BrowseShardPlan {
-                shard_index,
-                ranges: shard_ranges,
-                browse_partitions: shard_partitions,
-            });
-        }
+    let worker_count = active.len().min(max_consumers);
+    let mut assignments: Vec<Vec<i32>> = (0..worker_count).map(|_| Vec::new()).collect();
+    let mut loads = vec![0i128; worker_count];
+    for (partition, width) in active {
+        let worker_index = (0..worker_count)
+            .min_by(|left, right| {
+                loads[*left]
+                    .cmp(&loads[*right])
+                    .then_with(|| left.cmp(right))
+            })
+            .expect("an active partition requires at least one worker");
+        assignments[worker_index].push(partition);
+        loads[worker_index] = loads[worker_index].saturating_add(width);
     }
-    plans
+
+    assignments
+        .into_iter()
+        .enumerate()
+        .map(|(worker_index, mut worker_partitions)| {
+            worker_partitions.sort_unstable();
+            let worker_ranges = worker_partitions
+                .iter()
+                .map(|partition| (*partition, ranges[partition].clone()))
+                .collect();
+            let worker_browse_partitions = worker_partitions
+                .iter()
+                .map(|partition| (*partition, browse_partitions[partition].clone()))
+                .collect();
+            BrowseWorkerPlan {
+                worker_index,
+                partitions: worker_partitions,
+                ranges: worker_ranges,
+                browse_partitions: worker_browse_partitions,
+            }
+        })
+        .collect()
 }
 
 /// 已完成 metadata/watermark/游标规划的 worker 输入。第一个 worker 复用规划 consumer，
-/// 其余 worker 才新建 consumer，保证 Consumer 总数等于非空 shard 数而不是 shard 数 + 1。
+/// 其余 worker 才新建 consumer，保证 Consumer 总数等于有效 worker 数而不是 worker 数 + 1。
 struct PreparedBrowseQuery {
     consumer: Option<QueryConsumer>,
     ranges: HashMap<i32, TimeRangeInfo>,
     browse_partitions: HashMap<i32, PartitionBrowseCursor>,
     large_fetch: bool,
-    shard_index: usize,
+    worker_index: usize,
     /// 所有 worker 与规划阶段共享同一页的起始时间，不能把 85s 总上限重复计算 10 次。
     query_started_at: std::time::Instant,
 }
@@ -3541,7 +3477,7 @@ fn emit_parallel_message(
 
 struct ParallelProgressState {
     reports: HashMap<usize, SearchProgress>,
-    /// 每个 shard 开始 Fetch 前负责的分区；未上报的 shard 必须仍视为等待中。
+    /// 每个 worker 开始 Fetch 前负责的分区；未上报的 worker 必须仍视为等待中。
     initial_waiting_partitions: HashMap<usize, Vec<i32>>,
     callback: Option<Box<dyn FnMut(SearchProgress) + Send>>,
     partitions_total: usize,
@@ -3549,8 +3485,8 @@ struct ParallelProgressState {
 }
 
 impl ParallelProgressState {
-    fn report(&mut self, shard_index: usize, progress: SearchProgress) {
-        self.reports.insert(shard_index, progress);
+    fn report(&mut self, worker_index: usize, progress: SearchProgress) {
+        self.reports.insert(worker_index, progress);
         let Some(callback) = self.callback.as_mut() else {
             return;
         };
@@ -3566,9 +3502,9 @@ impl ParallelProgressState {
         let mut waiting_partitions: Vec<i32> = self
             .initial_waiting_partitions
             .iter()
-            .flat_map(|(shard_index, initial)| {
+            .flat_map(|(worker_index, initial)| {
                 self.reports
-                    .get(shard_index)
+                    .get(worker_index)
                     .map_or(initial, |report| &report.waiting_partitions)
                     .iter()
                     .copied()
@@ -3591,7 +3527,8 @@ impl ParallelProgressState {
     }
 }
 
-/// 首屏之后的大批量浏览：所有分区按同一 shard 编号组合，一个 worker 消费所有分区的该段。
+/// 首屏之后的大批量浏览：每个 worker 负责互不重叠的完整分区集合。
+/// 不在同一分区内切 offset 段，避免多个 consumer 向后预取相同消息。
 /// 所有 worker 共用唯一的发送器锁；join 全部线程后才提交游标，调用方随后只 flush 一次尾批。
 #[allow(clippy::too_many_arguments)]
 fn run_parallel_browse(
@@ -3607,7 +3544,7 @@ fn run_parallel_browse(
 ) -> Result<QueryOutcome> {
     let scan_newest = base_browse_cursor.scan_newest;
     // 正常游标在大批量页满足 range_len <= remaining。异常/旧版半窗若不满足，
-    // 各 shard 独立 remaining 可能叠加超额，必须保留单 consumer 的分区级总额度控制。
+    // 各 worker 独立 remaining 可能叠加超额，必须保留单 consumer 的分区级总额度控制。
     let requires_serial_quota = params.partitions.iter().any(|partition| {
         let range = &ranges[partition];
         let state = &browse_partitions[partition];
@@ -3622,34 +3559,34 @@ fn run_parallel_browse(
         );
         Vec::new()
     } else {
-        plan_browse_shards(
+        plan_browse_workers(
             &params.partitions,
             &ranges,
             &browse_partitions,
-            scan_newest,
             BROWSE_PARALLEL_CONSUMERS,
         )
     };
-    if plans.is_empty() {
-        // 空范围或异常半窗的串行额度回退都复用规划 consumer，不再创建 worker。
+    if plans.len() <= 1 {
+        // 空范围、异常半窗、单分区或只有一个有效分区时，直接复用规划 consumer 串行读取。
+        // 单分区不再创建第二套并发执行与发送状态。
         params.prepared_browse = Some(PreparedBrowseQuery {
             consumer: Some(consumer),
             ranges,
             browse_partitions,
             large_fetch,
-            shard_index: 0,
+            worker_index: 0,
             query_started_at: query_start,
         });
         return run_message_query_inner(params, cancel, emit);
     }
 
     tracing::info!(
-        "[Query] parallel browse: topic={}, consumers={}, shards={:?}",
+        "[Query] parallel browse by partition: topic={}, consumers={}, assignments={:?}",
         params.topic,
         plans.len(),
         plans
             .iter()
-            .map(|plan| plan.shard_index)
+            .map(|plan| (plan.worker_index, plan.partitions.clone()))
             .collect::<Vec<_>>()
     );
 
@@ -3668,7 +3605,7 @@ fn run_parallel_browse(
                     .map(|(partition, _)| *partition)
                     .collect();
                 partitions.sort_unstable();
-                (plan.shard_index, partitions)
+                (plan.worker_index, partitions)
             })
             .collect();
         Arc::new(Mutex::new(ParallelProgressState {
@@ -3690,7 +3627,7 @@ fn run_parallel_browse(
     let worker_results = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(plans.len());
         for plan in plans {
-            let shard_index = plan.shard_index;
+            let worker_index = plan.worker_index;
             let mut worker_cursor = base_browse_cursor.clone();
             worker_cursor.partitions = plan.browse_partitions.clone();
             let progress_callback = progress.as_ref().map(|progress| {
@@ -3699,13 +3636,13 @@ fn run_parallel_browse(
                     let mut progress = progress
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    progress.report(shard_index, report);
+                    progress.report(worker_index, report);
                 }) as Box<dyn FnMut(SearchProgress) + Send>
             });
             let worker_params = QueryParams {
                 brokers: params.brokers.clone(),
                 topic: params.topic.clone(),
-                partitions: params.partitions.clone(),
+                partitions: plan.partitions,
                 offset: params.offset,
                 max_messages: params.max_messages,
                 start_time: params.start_time,
@@ -3729,7 +3666,7 @@ fn run_parallel_browse(
                     ranges: plan.ranges,
                     browse_partitions: plan.browse_partitions,
                     large_fetch,
-                    shard_index,
+                    worker_index,
                     query_started_at: query_start,
                 }),
             };
@@ -3739,7 +3676,7 @@ fn run_parallel_browse(
             let error_cancel = worker_cancel.clone();
             let emitted = Arc::clone(&emitted);
             handles.push((
-                shard_index,
+                worker_index,
                 scope.spawn(move || {
                     let mut worker_emit = move |message: crate::kafka::consumer::KafkaMessage| {
                         emit_parallel_message(&emitted, &emit_cancel, message)
@@ -3750,11 +3687,11 @@ fn run_parallel_browse(
                         Ok(result) => result,
                         Err(_) => Err(AppError::Internal(format!(
                             "Parallel browse worker {} panicked",
-                            shard_index
+                            worker_index
                         ))),
                     };
                     if result.is_err() {
-                        // Err 和 panic 都必须立即唤醒同组 worker，不能等其他 shard 自然超时。
+                        // Err 和 panic 都必须立即唤醒同组 worker，不能等其他 worker 自然超时。
                         error_cancel.cancel();
                     }
                     result
@@ -3764,11 +3701,11 @@ fn run_parallel_browse(
 
         handles
             .into_iter()
-            .map(|(shard_index, handle)| match handle.join() {
+            .map(|(worker_index, handle)| match handle.join() {
                 Ok(result) => result,
                 Err(_) => Err(AppError::Internal(format!(
                     "Parallel browse worker {} panicked",
-                    shard_index
+                    worker_index
                 ))),
             })
             .collect::<Vec<_>>()
@@ -3892,7 +3829,7 @@ fn run_parallel_browse(
     })
 }
 
-/// 消息查询引擎：默认单 consumer 读取所有分区；大批量普通浏览在规划后切换分段并发。
+/// 消息查询引擎：默认单 consumer 读取所有分区；大批量普通浏览在规划后切换分区并发。
 /// 流式列表命中即输出；非流式/导出保留 K 路归并有序输出。
 /// 阻塞实现，调用方必须用 spawn_blocking 包裹。返回发送条数及可选搜索进度/游标。
 fn run_message_query(
@@ -3932,16 +3869,16 @@ fn run_message_query_inner(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let shard_suffix = prepared_browse
+    let worker_suffix = prepared_browse
         .as_ref()
         .map_or_else(String::new, |prepared| {
-            format!("-shard-{}", prepared.shard_index)
+            format!("-worker-{}", prepared.worker_index)
         });
     let group_id = format!(
         "kafka-mgr-query-{}-{}{}",
         std::process::id(),
         unique_suffix,
-        shard_suffix
+        worker_suffix
     );
     let large_fetch = prepared_browse.as_ref().map_or_else(
         || {
@@ -4116,7 +4053,7 @@ fn run_message_query_inner(
         && params
             .browse_options
             .as_ref()
-            .is_some_and(|options| options.use_parallel_consumers(params.max_messages))
+            .is_some_and(|options| options.use_parallel_consumers())
     {
         return run_parallel_browse(
             params,
@@ -4741,7 +4678,7 @@ impl StreamBatcher {
     }
 }
 
-/// 流式消息获取：默认单 consumer 全分区读取，大批量浏览首屏后分段并发。
+/// 流式消息获取：默认单 consumer 全分区读取，大批量浏览首屏后按分区并发。
 /// 命中即输出；首批 100 条、后续 500 条/8MiB 推送。
 /// 列表顺序由前端排序；普通浏览每页独立 consumer，不使用 pause/resume。
 /// 返回实际发送的消息条数（由调用方写入 complete 事件的 actual_total）
@@ -7809,14 +7746,14 @@ mod query_engine_tests {
     }
 
     #[test]
-    fn test_browse_page_size_preserves_20_and_parallel_only_above_200() {
+    fn test_browse_first_page_is_serial_and_every_continuation_allows_partition_parallel() {
         let first = BrowseOptions::from_body(&serde_json::json!({"browse_paged": true}), 10_000)
             .unwrap()
             .unwrap();
         assert_eq!(first.page_size, 20);
         assert_eq!(first.total_target(10_000, 6), 120);
         assert!(first.cursor.is_none());
-        assert!(!first.use_parallel_consumers(10_000));
+        assert!(!first.use_parallel_consumers());
 
         let cursor = MessageBrowseCursor {
             version: BROWSE_CURSOR_VERSION,
@@ -7841,7 +7778,8 @@ mod query_engine_tests {
         .unwrap();
         assert_eq!(next.page_size, 200);
         assert!(next.cursor.is_some());
-        assert!(!next.use_parallel_consumers(200));
+        assert!(next.use_parallel_consumers());
+
         let mut single_consumer_cursor = next.cursor.clone().unwrap();
         let mut remaining_state = browse_state(0, 1000, 200, true);
         remaining_state.remaining = 180;
@@ -7855,154 +7793,167 @@ mod query_engine_tests {
         assert_eq!(
             single_consumer_page.total_target(200, 1),
             180,
-            "200 配置首屏后应由单 Consumer 一次读取剩余 180，而不是再切 100"
+            "续页一次读取剩余 180；单个有效分区由规划阶段回退单 Consumer"
         );
 
-        let mut large_cursor = next.cursor.clone().unwrap();
-        large_cursor.max_messages = 201;
-        let large = BrowseOptions::from_body(
+        // 小批量续页也允许分区并发，不再存在 200 条阈值。
+        let mut small_cursor = next.cursor.clone().unwrap();
+        small_cursor.max_messages = 3;
+        let small = BrowseOptions::from_body(
             &serde_json::json!({
                 "browse_paged": true,
-                "browse_cursor": large_cursor,
+                "browse_cursor": small_cursor,
             }),
-            201,
+            3,
         )
         .unwrap()
         .unwrap();
-        assert_eq!(large.page_size, 201);
-        assert!(large.use_parallel_consumers(201));
+        assert_eq!(small.page_size, 3);
+        assert!(small.use_parallel_consumers());
 
-        let mut first_page_retry = large.cursor.clone().unwrap();
+        let mut first_page_retry = small.cursor.clone().unwrap();
         first_page_retry.completed_pages = 0;
         let retry = BrowseOptions::from_body(
             &serde_json::json!({
                 "browse_paged": true,
                 "browse_cursor": first_page_retry,
             }),
-            201,
+            3,
         )
         .unwrap()
         .unwrap();
         assert_eq!(retry.page_size, 20);
-        assert!(!retry.use_parallel_consumers(201));
+        assert!(!retry.use_parallel_consumers());
+    }
+
+    fn browse_continuation_fixture(high: i64) -> (TimeRangeInfo, PartitionBrowseCursor) {
+        let mut state = browse_state(0, high, 1000, true);
+        let first = plan_search_window(&mut state.position, 20, true).unwrap();
+        finish_dense_browse_window(&mut state, first.0, first.1, true);
+        let window = plan_search_window(&mut state.position, state.remaining, true).unwrap();
+        (
+            TimeRangeInfo {
+                start_offset: window.0,
+                end_offset: window.1,
+                low_watermark: 0,
+                high_watermark: high,
+            },
+            state,
+        )
     }
 
     #[test]
-    fn test_parallel_offset_segments_are_dense_in_both_directions() {
-        // newest 首页已读 980..=999，剩余 181 条对应 799..=979。
-        let newest = split_browse_offset_range(799, 979, 10, true);
-        assert_eq!(newest.len(), 10);
-        assert_eq!(newest.first(), Some(&(961, 979))); // 余数分给消费方向上的首段：19 条。
-        assert_eq!(newest.last(), Some(&(799, 816)));
-        for pair in newest.windows(2) {
-            assert_eq!(pair[0].0, pair[1].1 + 1);
+    fn test_parallel_browse_workers_never_split_or_share_a_partition() {
+        let expected_partitions: Vec<i32> = (0..24).collect();
+        let mut ranges = HashMap::new();
+        let mut browse_partitions = HashMap::new();
+        for partition in &expected_partitions {
+            let (range, state) = browse_continuation_fixture(1000);
+            ranges.insert(*partition, range);
+            browse_partitions.insert(*partition, state);
         }
+
+        let plans = plan_browse_workers(
+            &expected_partitions,
+            &ranges,
+            &browse_partitions,
+            BROWSE_PARALLEL_CONSUMERS,
+        );
+        assert_eq!(plans.len(), BROWSE_PARALLEL_CONSUMERS);
+        let mut assigned: Vec<i32> = plans
+            .iter()
+            .flat_map(|plan| plan.partitions.iter().copied())
+            .collect();
+        assigned.sort_unstable();
         assert_eq!(
-            newest
-                .iter()
-                .map(|(start, end)| end - start + 1)
-                .sum::<i64>(),
-            181
+            assigned, expected_partitions,
+            "所有有效分区必须且只能出现在一个 worker 中"
         );
 
-        let oldest = split_browse_offset_range(100, 280, 10, false);
-        assert_eq!(oldest.first(), Some(&(100, 118)));
-        assert_eq!(oldest.last(), Some(&(263, 280)));
-        for pair in oldest.windows(2) {
-            assert_eq!(pair[0].1 + 1, pair[1].0);
+        for (index, plan) in plans.iter().enumerate() {
+            assert_eq!(plan.worker_index, index);
+            assert!(!plan.partitions.is_empty());
+            assert_eq!(plan.ranges.len(), plan.partitions.len());
+            assert_eq!(plan.browse_partitions.len(), plan.partitions.len());
+            for partition in &plan.partitions {
+                let source_range = &ranges[partition];
+                let worker_range = &plan.ranges[partition];
+                assert_eq!(
+                    (worker_range.start_offset, worker_range.end_offset),
+                    (source_range.start_offset, source_range.end_offset),
+                    "分区 {partition} 的 offset 范围不能被切开"
+                );
+                let source = &browse_partitions[partition];
+                let worker = &plan.browse_partitions[partition];
+                assert_eq!(worker.remaining, source.remaining);
+                assert_eq!(worker.position.start_offset, source.position.start_offset);
+                assert_eq!(worker.position.end_offset, source.position.end_offset);
+                assert_eq!(worker.position.window_start, source.position.window_start);
+                assert_eq!(worker.position.window_end, source.position.window_end);
+                assert_eq!(worker.position.next_offset, source.position.next_offset);
+            }
         }
     }
 
     #[test]
-    fn test_parallel_offset_segments_handle_empty_short_and_i64_extremes() {
-        assert!(split_browse_offset_range(100, 99, 10, true).is_empty());
-        assert!(split_browse_offset_range(100, 100, 0, true).is_empty());
-        assert_eq!(split_browse_offset_range(7, 7, 10, true), vec![(7, 7)]);
-        let short = split_browse_offset_range(0, 4, 10, false);
-        assert_eq!(short, vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)]);
+    fn test_parallel_browse_workers_skip_empty_and_preserve_single_partition() {
+        let (active_range, active_state) = browse_continuation_fixture(1000);
+        let empty_range = TimeRangeInfo {
+            start_offset: 1000,
+            end_offset: 999,
+            low_watermark: 0,
+            high_watermark: 1000,
+        };
+        let mut empty_state = browse_state(0, 1000, 1000, true);
+        empty_state.position = PartitionSearchCursor::new(1000, 999, true);
+        let mut exhausted_state = browse_state(0, 1000, 1000, true);
+        exhausted_state.remaining = 0;
+        exhausted_state.position.done = true;
+        let ranges = HashMap::from([
+            (0, active_range.clone()),
+            (1, empty_range.clone()),
+            (2, empty_range),
+        ]);
+        let browse_partitions = HashMap::from([
+            (0, active_state),
+            (1, empty_state),
+            (2, exhausted_state),
+        ]);
 
-        let upper = split_browse_offset_range(i64::MAX - 2, i64::MAX, 2, false);
-        assert_eq!(
-            upper,
-            vec![(i64::MAX - 2, i64::MAX - 1), (i64::MAX, i64::MAX)]
+        let plans = plan_browse_workers(
+            &[0, 1, 2],
+            &ranges,
+            &browse_partitions,
+            BROWSE_PARALLEL_CONSUMERS,
         );
-        let full = split_browse_offset_range(i64::MIN, i64::MAX, 10, false);
-        assert_eq!(full.first().map(|range| range.0), Some(i64::MIN));
-        assert_eq!(full.last().map(|range| range.1), Some(i64::MAX));
-        for pair in full.windows(2) {
-            assert_eq!(i128::from(pair[0].1) + 1, i128::from(pair[1].0));
-        }
+        assert_eq!(plans.len(), 1, "单分区只规划一个 consumer，由调用方回退串行路径");
+        assert_eq!(plans[0].partitions, vec![0]);
+        let worker_range = &plans[0].ranges[&0];
+        assert_eq!(
+            (worker_range.start_offset, worker_range.end_offset),
+            (active_range.start_offset, active_range.end_offset)
+        );
+        assert!(plan_browse_workers(
+            &[1, 2],
+            &ranges,
+            &browse_partitions,
+            BROWSE_PARALLEL_CONSUMERS,
+        )
+        .is_empty());
+        assert!(
+            plan_browse_workers(&[0], &ranges, &browse_partitions, 0).is_empty(),
+            "max_consumers=0 不应生成 worker"
+        );
+    }
 
+    #[test]
+    fn test_search_window_handles_i64_min_start() {
         let mut negative = PartitionSearchCursor::new(i64::MIN, i64::MIN + 5, true);
         assert_eq!(
             plan_search_window(&mut negative, 10, true),
             Some((i64::MIN, i64::MIN + 5)),
             "饱和减法不能把 low watermark 向后跳一条"
         );
-    }
-
-    #[test]
-    fn test_parallel_browse_plan_skips_empty_workers_and_reads_whole_segments() {
-        let mut state = browse_state(0, 1000, 201, true);
-        let first = plan_search_window(&mut state.position, 20, true).unwrap();
-        finish_dense_browse_window(&mut state, first.0, first.1, true);
-        assert_eq!(state.remaining, 181);
-        let page_range = plan_search_window(&mut state.position, state.remaining, true).unwrap();
-        assert_eq!(page_range, (799, 979));
-        let ranges = HashMap::from([(
-            0,
-            TimeRangeInfo {
-                start_offset: page_range.0,
-                end_offset: page_range.1,
-                low_watermark: 0,
-                high_watermark: 1000,
-            },
-        )]);
-        let browse_partitions = HashMap::from([(0, state.clone())]);
-        let plans = plan_browse_shards(
-            &[0],
-            &ranges,
-            &browse_partitions,
-            true,
-            BROWSE_PARALLEL_CONSUMERS,
-        );
-        assert_eq!(plans.len(), 10);
-        let expected = split_browse_offset_range(799, 979, 10, true);
-        for plan in &plans {
-            let range = &plan.ranges[&0];
-            let position = &plan.browse_partitions[&0].position;
-            assert_eq!(
-                (range.start_offset, range.end_offset),
-                expected[plan.shard_index]
-            );
-            // 初始窗口覆盖整段，不再进入 100 条一页的窗口规划。
-            assert_eq!(position.window_start, Some(range.start_offset));
-            assert_eq!(position.window_end, Some(range.end_offset));
-            assert_eq!(position.next_offset, range.start_offset);
-            assert!(!position.done);
-        }
-
-        // 指定 offset 已越过 high watermark（或空分区）时没有任何非空 shard。
-        let mut empty_state = state;
-        empty_state.position = PartitionSearchCursor::new(1000, 999, false);
-        let empty_ranges = HashMap::from([(
-            0,
-            TimeRangeInfo {
-                start_offset: 1000,
-                end_offset: 999,
-                low_watermark: 0,
-                high_watermark: 1000,
-            },
-        )]);
-        let empty_partitions = HashMap::from([(0, empty_state)]);
-        assert!(plan_browse_shards(
-            &[0],
-            &empty_ranges,
-            &empty_partitions,
-            false,
-            BROWSE_PARALLEL_CONSUMERS,
-        )
-        .is_empty());
     }
 
     #[test]
@@ -8161,7 +8112,7 @@ mod query_engine_tests {
     }
 
     #[test]
-    fn test_parallel_progress_keeps_unreported_shards_waiting() {
+    fn test_parallel_progress_keeps_unreported_workers_waiting() {
         fn empty_report() -> SearchProgress {
             SearchProgress {
                 scanned_messages: 0,
