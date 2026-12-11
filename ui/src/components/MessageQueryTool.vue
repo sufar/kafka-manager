@@ -541,6 +541,7 @@ import { useCanGoBack } from '@/composables/useCanGoBack';
 import { highlightJsonWithTemplate, clearTemplateCache } from '@/utils/json-highlight';
 import { formatJson } from '@/utils/json';
 import { filterMessagesByKeyword } from '@/utils/message-filter';
+import { normalizeMessagePartition } from '@/utils/message-tabs';
 import FavoriteButton from '@/components/FavoriteButton.vue';
 import SendMessageModal from '@/components/SendMessageModal.vue';
 import SentMessageHistory from '@/components/SentMessageHistory.vue';
@@ -597,13 +598,18 @@ const EMPTY_SEARCH_PROGRESS = (): MessageSearchProgress => ({
 });
 
 // Props - 从父组件接收 cluster 和 topic
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   cluster?: string;
   topic?: string;
-}>();
+  partition?: string | number;
+  active?: boolean;
+}>(), {
+  active: true,
+});
 
 const emit = defineEmits<{
   navigate: [{ path: string; query?: Record<string, string> }];
+  'partition-change': [{ cluster: string; topic: string; partition: string | number }];
 }>();
 
 // 状态 - 使用 shallowRef 避免深度响应式带来的性能问题
@@ -787,7 +793,7 @@ function togglePartitionSort() {
 const selectedCluster = ref('');
 const clusterName = computed(() => selectedCluster.value);
 const selectedTopic = ref('');
-const selectedPartition = ref<string | number>('all');
+const selectedPartition = ref<string | number>(normalizeMessagePartition(props.partition));
 const fetchMode = ref<'newest' | 'oldest'>('newest');
 const maxMessages = ref(100);
 
@@ -1884,19 +1890,16 @@ onMounted(async () => {
 
   // 如果 props 没有，从 URL 参数获取
   if (!selectedCluster.value || !selectedTopic.value) {
-    const { cluster, topic, partition } = route.query;
+    const { cluster, topic } = route.query;
     if (cluster && typeof cluster === 'string') {
       selectedCluster.value = cluster;
     }
     if (topic && typeof topic === 'string') {
       selectedTopic.value = topic;
     }
-    if (partition && typeof partition === 'string') {
-      const partitionNum = parseInt(partition, 10);
-      if (!isNaN(partitionNum)) {
-        selectedPartition.value = partitionNum;
-      }
-    }
+  }
+  if (props.partition === undefined) {
+    selectedPartition.value = normalizeMessagePartition(route.query.partition);
   }
 
   // 加载分区信息并自动查询
@@ -1907,11 +1910,9 @@ onMounted(async () => {
     await queryMessages();
   }
 
-  // 添加键盘事件监听
-  document.addEventListener('keydown', handleKeyNavigation);
-
-  // 监听模板变化事件
-  window.addEventListener('json-highlight-changed', handleTemplateChange as EventListener);
+  if (props.active) {
+    addGlobalListeners();
+  }
 });
 
 // 监听 props 变化
@@ -1950,15 +1951,10 @@ watch(() => props.topic, async (newTopic, oldTopic) => {
   }
 });
 
-// 监听路由参数变化（从左侧菜单树点击分区）
-watch(() => route.query.partition, async (partition, oldPartition) => {
-  let nextPartition: string | number = 'all';
-  if (partition && typeof partition === 'string') {
-    const partitionNum = parseInt(partition, 10);
-    if (!isNaN(partitionNum)) {
-      nextPartition = partitionNum;
-    }
-  }
+// 分区参数由 MessagesView 按页签传入，避免缓存页签响应其他 Topic 的路由。
+watch(() => props.partition, async (partition) => {
+  if (partition === undefined) return;
+  const nextPartition = normalizeMessagePartition(partition);
   if (selectedPartition.value === nextPartition) return;
   selectedPartition.value = nextPartition;
   // 活动分页/搜索不能因 loading 直接丢掉分区切换；先取消旧请求再按新条件查询。
@@ -1968,6 +1964,44 @@ watch(() => route.query.partition, async (partition, oldPartition) => {
   }
 });
 
+watch(selectedPartition, (partition) => {
+  if (!selectedCluster.value || !selectedTopic.value) return;
+  emit('partition-change', {
+    cluster: selectedCluster.value,
+    topic: selectedTopic.value,
+    partition,
+  });
+});
+
+function addGlobalListeners() {
+  // 防御性去重，避免重复注册全局事件。
+  document.removeEventListener('keydown', handleKeyNavigation);
+  window.removeEventListener('json-highlight-changed', handleTemplateChange as EventListener);
+  document.addEventListener('keydown', handleKeyNavigation);
+  window.addEventListener('json-highlight-changed', handleTemplateChange as EventListener);
+}
+
+function removeGlobalListeners() {
+  document.removeEventListener('keydown', handleKeyNavigation);
+  window.removeEventListener('json-highlight-changed', handleTemplateChange as EventListener);
+}
+
+watch(() => props.active, (active) => {
+  if (active) {
+    addGlobalListeners();
+    nextTick(() => {
+      scrollerRef.value?.refresh();
+      scrollerRefMobile.value?.refresh();
+    });
+    return;
+  }
+
+  removeGlobalListeners();
+  stopResize();
+  stopColumnResize();
+  closeDetailSearch();
+});
+
 onUnmounted(() => {
   if (loading.value) {
     stopQuery();
@@ -1975,10 +2009,7 @@ onUnmounted(() => {
   stopResize();
   stopColumnResize();
   closeDetailSearch();
-  // 移除键盘事件监听
-  document.removeEventListener('keydown', handleKeyNavigation);
-  // 移除模板变化事件监听
-  window.removeEventListener('json-highlight-changed', handleTemplateChange as EventListener);
+  removeGlobalListeners();
 });
 
 // Close detail search when selected message changes
