@@ -526,7 +526,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch, shallowRef, nextTick, reactive } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount, watch, shallowRef, nextTick, reactive } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { RecycleScroller } from 'vue-virtual-scroller';
 import { apiClient } from '@/api/client';
@@ -542,6 +542,7 @@ import { highlightJsonWithTemplate, clearTemplateCache } from '@/utils/json-high
 import { formatJson } from '@/utils/json';
 import { filterMessagesByKeyword } from '@/utils/message-filter';
 import { normalizeMessagePartition } from '@/utils/message-tabs';
+import { runMessageQueryMount } from '@/utils/message-query-lifecycle';
 import FavoriteButton from '@/components/FavoriteButton.vue';
 import SendMessageModal from '@/components/SendMessageModal.vue';
 import SentMessageHistory from '@/components/SentMessageHistory.vue';
@@ -814,6 +815,7 @@ const streamingProgress = ref<{ received: number; total: number; isStreaming: bo
 let currentAbortController: StreamHandle | null = null;
 let currentRequestId = 0;
 let isAborted = false;  // 取消标志
+let isDisposed = false; // 组件销毁后，禁止异步挂载/分页续跑
 // 非响应式消息缓存，减少响应式更新频率
 let pendingMessages: Message[] = [];
 // 与后端动态推送批次一致：首批 100 条，后续 500 条。
@@ -1031,14 +1033,14 @@ const canQuery = computed(() => {
 
 // 方法
 async function loadPartitions() {
-  if (!selectedCluster.value || !selectedTopic.value) return;
+  if (isDisposed || !selectedCluster.value || !selectedTopic.value) return;
 
   const cluster = selectedCluster.value;
   const topic = selectedTopic.value;
   try {
     const detail = await apiClient.getTopicDetail(cluster, topic);
     // 异步返回时页面可能已切换，旧响应不能覆盖新 Topic 的分区。
-    if (selectedCluster.value !== cluster || selectedTopic.value !== topic) return;
+    if (isDisposed || selectedCluster.value !== cluster || selectedTopic.value !== topic) return;
     partitions.value = detail.partitions?.map((p: { id: number }) => p.id) || [];
   } catch (e) {
     console.error('Failed to fetch partitions:', e);
@@ -1047,7 +1049,7 @@ async function loadPartitions() {
 
 // 记录浏览历史
 async function recordHistory() {
-  if (!selectedCluster.value || !selectedTopic.value) return;
+  if (isDisposed || !selectedCluster.value || !selectedTopic.value) return;
   try {
     await apiClient.recordTopicHistory(selectedCluster.value, selectedTopic.value);
   } catch (e) {
@@ -1076,7 +1078,7 @@ function validateQueryTimeFilters(): boolean {
 }
 
 async function startNewBrowse() {
-  if (loading.value || !selectedCluster.value || !selectedTopic.value) return;
+  if (isDisposed || loading.value || !selectedCluster.value || !selectedTopic.value) return;
   if (!validateQueryTimeFilters()) return;
 
   stopQuery();
@@ -1135,6 +1137,10 @@ function runBrowsePage(
   runStartedAt: number,
 ): Promise<MessageBrowseCompletion | null> {
   return new Promise((resolve) => {
+    if (isDisposed) {
+      resolve(null);
+      return;
+    }
     currentRequestId++;
     const requestId = currentRequestId;
     let settled = false;
@@ -1313,7 +1319,7 @@ async function executeBrowse(session: BrowseSession) {
 
   try {
     // 同一时刻只有一个后台分页任务；每页成功后才推进到下一页。
-    while (browseSession.value === session && session.hasMore && runId === browseRunId
+    while (!isDisposed && browseSession.value === session && session.hasMore && runId === browseRunId
       && browseSessionMatchesInputs.value) {
       const summary = await runBrowsePage(session, runStartedAt);
       if (!summary || runId !== browseRunId || isAborted) {
@@ -1357,6 +1363,7 @@ async function executeBrowse(session: BrowseSession) {
 }
 
 async function queryMessages() {
+  if (isDisposed) return;
   console.log('[MessageQueryTool] queryMessages called, canQuery:', canQuery.value, 'isAborted:', isAborted);
   if (!canQuery.value) return;
   await startNewBrowse();
@@ -1877,42 +1884,42 @@ function copyMessageValue(msg: any) {
 }
 
 onMounted(async () => {
-  // 加载设置（包括 max_messages）
-  await loadSettings();
+  await runMessageQueryMount(() => isDisposed, {
+    loadSettings,
+    initializeInputs: () => {
+      // 优先使用 props 传入的 cluster 和 topic
+      if (props.cluster) {
+        selectedCluster.value = props.cluster;
+      }
+      if (props.topic) {
+        selectedTopic.value = props.topic;
+      }
 
-  // 优先使用 props 传入的 cluster 和 topic
-  if (props.cluster) {
-    selectedCluster.value = props.cluster;
-  }
-  if (props.topic) {
-    selectedTopic.value = props.topic;
-  }
+      // 如果 props 没有，从 URL 参数获取
+      if (!selectedCluster.value || !selectedTopic.value) {
+        const { cluster, topic } = route.query;
+        if (cluster && typeof cluster === 'string') {
+          selectedCluster.value = cluster;
+        }
+        if (topic && typeof topic === 'string') {
+          selectedTopic.value = topic;
+        }
+      }
+      if (props.partition === undefined) {
+        selectedPartition.value = normalizeMessagePartition(route.query.partition);
+      }
 
-  // 如果 props 没有，从 URL 参数获取
-  if (!selectedCluster.value || !selectedTopic.value) {
-    const { cluster, topic } = route.query;
-    if (cluster && typeof cluster === 'string') {
-      selectedCluster.value = cluster;
-    }
-    if (topic && typeof topic === 'string') {
-      selectedTopic.value = topic;
-    }
-  }
-  if (props.partition === undefined) {
-    selectedPartition.value = normalizeMessagePartition(route.query.partition);
-  }
-
-  // 加载分区信息并自动查询
-  if (selectedCluster.value && selectedTopic.value) {
-    await loadPartitions();
-    // 记录浏览历史
-    recordHistory();
-    await queryMessages();
-  }
-
-  if (props.active) {
-    addGlobalListeners();
-  }
+      return !!(selectedCluster.value && selectedTopic.value);
+    },
+    loadPartitions,
+    recordHistory,
+    queryMessages,
+    addGlobalListeners: () => {
+      if (props.active) {
+        addGlobalListeners();
+      }
+    },
+  });
 });
 
 // 监听 props 变化
@@ -1923,7 +1930,7 @@ watch(() => props.cluster, async (newCluster, oldCluster) => {
     selectedCluster.value = newCluster;
     const topicAtStart = selectedTopic.value;
     await loadPartitions();
-    if (selectedCluster.value !== newCluster || selectedTopic.value !== topicAtStart) return;
+    if (isDisposed || selectedCluster.value !== newCluster || selectedTopic.value !== topicAtStart) return;
     if (selectedCluster.value && selectedTopic.value) {
       // 记录浏览历史
       recordHistory();
@@ -1942,7 +1949,7 @@ watch(() => props.topic, async (newTopic, oldTopic) => {
     partitions.value = [];
     messages.value = [];
     await loadPartitions();
-    if (selectedTopic.value !== newTopic || selectedCluster.value !== clusterAtStart) return;
+    if (isDisposed || selectedTopic.value !== newTopic || selectedCluster.value !== clusterAtStart) return;
     if (selectedCluster.value && selectedTopic.value) {
       // 记录浏览历史
       recordHistory();
@@ -1974,6 +1981,7 @@ watch(selectedPartition, (partition) => {
 });
 
 function addGlobalListeners() {
+  if (isDisposed) return;
   // 防御性去重，避免重复注册全局事件。
   document.removeEventListener('keydown', handleKeyNavigation);
   window.removeEventListener('json-highlight-changed', handleTemplateChange as EventListener);
@@ -2002,10 +2010,10 @@ watch(() => props.active, (active) => {
   closeDetailSearch();
 });
 
-onUnmounted(() => {
-  if (loading.value) {
-    stopQuery();
-  }
+onBeforeUnmount(() => {
+  // Vue 不会取消 async onMounted/watch 的后续 Promise；先使所有续跑失效，再取消当前页。
+  isDisposed = true;
+  stopQuery();
   stopResize();
   stopColumnResize();
   closeDetailSearch();
@@ -2021,6 +2029,7 @@ watch(selectedMessage, () => {
 async function loadSettings() {
   try {
     const settings = await apiClient.getSettings(['messages.max_messages']);
+    if (isDisposed) return;
     for (const setting of settings) {
       if (setting.key === 'messages.max_messages') {
         const savedMax = parseInt(setting.value, 10);
