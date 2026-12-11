@@ -42,8 +42,8 @@ use tokio::sync::mpsc;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-/// 消息扫描属于重 I/O 操作。全局限制并发，避免多个“扫描全部保留消息”任务同时打满 Broker。
-static MESSAGE_QUERY_SEMAPHORE: Semaphore = Semaphore::const_new(2);
+/// 消息扫描属于重 I/O 操作。全局最多允许 10 个查询并行，避免无限制并发打满 Broker。
+static MESSAGE_QUERY_SEMAPHORE: Semaphore = Semaphore::const_new(10);
 
 /// 流式消息事件（通过 Tauri Channel 发送给前端，data 为结构化 JSON 对象，
 /// 前端直接使用，无需 JSON.parse——避免消息体被双重序列化）
